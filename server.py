@@ -149,7 +149,7 @@ def query(phone):
 _NAME_PREFIX_PATTERNS = [
     r'^\d{1,2}[/\-.]\d{1,2}(?:[/\-.]\d{2,4})?\b',  # 18/10, 18-10-26, 18.10.2026
     r'^(?:mon|tue|wed|thu|fri|sat|sun)\w*\b',      # Monday / Sun
-    r'^\d{1,2}(?::\d{2})?\s*(?:am|pm)\b',          # 3pm, 3:30pm
+    r'^\d{1,2}(?::\d{2})?\s*(?:am|pm)(?=\s|$|[^a-zA-Z])',  # 3pm, 3:30pm, 11pm煤氣罐
     r'^(?:today|tomorrow|tonight|yesterday|this|next|arvo|morning|afternoon|evening|noon)\b',
     r'^[-,.:/\s]+',                                # separator garbage between tokens
 ]
