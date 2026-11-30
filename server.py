@@ -208,9 +208,12 @@ def save_contact(phone, name):
     core = digits[-9:] if len(digits) >= 9 else digits
     safe_name = name.replace('\\', '\\\\').replace('"', '\\"')
     safe_e164 = e164.replace('"', '\\"')
+    # Use LaunchServices to start Contacts — more reliable than AppleScript
+    # `launch` inside a daemon context (no GUI session) because open -b goes
+    # through the proper LaunchServices path. No-op if already running.
+    subprocess.run(["open", "-b", "com.apple.AddressBook"], check=False)
+    time.sleep(1)
     script = f'''tell application "Contacts"
-    launch
-    delay 1
     set found to false
     repeat with p in (every person)
         repeat with ph in (phones of p)
