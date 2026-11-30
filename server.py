@@ -209,6 +209,8 @@ def save_contact(phone, name):
     safe_name = name.replace('\\', '\\\\').replace('"', '\\"')
     safe_e164 = e164.replace('"', '\\"')
     script = f'''tell application "Contacts"
+    launch
+    delay 1
     set found to false
     repeat with p in (every person)
         repeat with ph in (phones of p)
