@@ -340,7 +340,7 @@ def scan_keywords():
                                 # bark_title is like "📅 SMS Booking added: John"
                                 # → "Booking added: John saved to contact" or "Booking added: John ❌"
                                 base = bark_title.replace("📅 SMS ", "")
-                                final_title = (base + " saved to contact") if contact_ok else (base + " failed to save contact ❌")
+                                final_title = (base + " saved to contact ✅") if contact_ok else (base + " failed to save contact ❌")
                                 try:
                                     bark_req = urllib.request.Request(
                                         f"{WORKER}/send-bark?secret={s}",
