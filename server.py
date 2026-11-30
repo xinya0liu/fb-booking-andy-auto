@@ -337,12 +337,14 @@ def scan_keywords():
                             except Exception as ce:
                                 print(f"Save contact failed for {phone}: {ce}", flush=True)
                             if bark_title:
-                                contact_line = "✅ Contact saved" if contact_ok else "❌ Contact save failed"
-                                final_body = bark_body + ("\n" + contact_line if bark_body else contact_line)
+                                # bark_title is like "📅 SMS Booking added: John"
+                                # → "Booking added: John saved to contact" or "Booking added: John ❌"
+                                base = bark_title.replace("📅 SMS ", "")
+                                final_title = (base + " saved to contact") if contact_ok else (base + " ❌")
                                 try:
                                     bark_req = urllib.request.Request(
                                         f"{WORKER}/send-bark?secret={s}",
-                                        data=json.dumps({"title": bark_title, "body": final_body, "copy": bark_copy}).encode(),
+                                        data=json.dumps({"title": final_title, "body": bark_body, "copy": bark_copy}).encode(),
                                         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
                                         method="POST"
                                     )
