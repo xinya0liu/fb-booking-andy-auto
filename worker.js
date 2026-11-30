@@ -748,10 +748,10 @@ async function saveSmsFromAi(ai, env, cfg, phone = '') {
 
   const lines = [
     [t.label, ai.service, ai.price].filter(Boolean).join(' · '),
-    ai.address, ai.mobile && `📱 ${ai.mobile}`, ai.vehicle && `🚗 ${ai.vehicle}`, ai.ai_notes && `📝 ${ai.ai_notes}`,
+    ai.address, ai.mobile && ai.mobile, ai.vehicle && `Vehicle: ${ai.vehicle}`, ai.ai_notes && `Notes: ${ai.ai_notes}`,
   ].filter(Boolean);
   if (overlaps.length) lines.push(overlapLine(overlaps).trim());
-  return { bark_title: `📅 SMS Booking added: ${name}`, bark_body: lines.join('\n'), bark_copy: t.label };
+  return { bark_title: `SMS Booking added: ${name}`, bark_body: lines.join('\n'), bark_copy: t.label };
 }
 
 function arrayBufferToBase64(buffer) {
