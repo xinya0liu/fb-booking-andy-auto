@@ -87,6 +87,14 @@ export default {
       return customerCard(url.searchParams.get('n') || '', env);
     }
 
+    // server.py 保存 contact 后调此端点，把结果合并进 Bark 再发出
+    if (req.method === 'POST' && url.pathname === '/send-bark' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      const j = await req.json().catch(() => ({}));
+      await bark(env, j.title || '', j.body || '', j.link || '', j.copy || '');
+      return new Response('ok');
+    }
+
     // 临时测试路由：触发 Andy 的 Bark reminder
     if (req.method === 'GET' && url.pathname === '/test-bark' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
@@ -298,8 +306,8 @@ export default {
       if (!conversation) return new Response(JSON.stringify({ error: 'no conversation' }), { status: 400, headers: { 'content-type': 'application/json' } });
       const cfg = config(env);
       try {
-        const { reply, time_label } = await doKeywordBooking(conversation, phone, action, env, cfg, contactName);
-        return new Response(JSON.stringify({ ok: true, reply, time_label }), { headers: { 'content-type': 'application/json' } });
+        const { reply, time_label, bark_title, bark_body, bark_copy } = await doKeywordBooking(conversation, phone, action, env, cfg, contactName);
+        return new Response(JSON.stringify({ ok: true, reply, time_label, bark_title, bark_body, bark_copy }), { headers: { 'content-type': 'application/json' } });
       } catch (e) {
         console.error('imessage-keyword error', e);
         await bark(env, `⚠️ iMessage keyword failed`, e.message, '');
@@ -573,7 +581,7 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
   console.log(`AI extracted: name=${ai.name!==undefined} date=${!!ai.date} start=${!!ai.start} addr=${!!ai.address} svc=${!!ai.service} price=${!!ai.price}`);
   if (phone) ai.mobile = phone;
   if (action === 'confirmed' || action === 'confirm') {
-    await saveSmsFromAi(ai, env, cfg, phone);
+    const barkInfo = await saveSmsFromAi(ai, env, cfg, phone);
     const { y, m, d } = ai.date;
     const { h, min } = ai.start;
     const clock = `${h % 12 || 12}${min ? ':' + pad(min) : ''}${h < 12 ? 'am' : 'pm'}`;
@@ -584,7 +592,7 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
       const eclock = `${eh % 12 || 12}${ai.end.min ? ':' + pad(ai.end.min) : ''}${eh < 12 ? 'am' : 'pm'}`;
       when += ` – ${eclock}`;
     }
-    return { reply: `✅ Andy Auto AC Regas\nTime: ${when}\nSee you then!`, time_label: when };
+    return { reply: `✅ Andy Auto AC Regas\nTime: ${when}\nSee you then!`, time_label: when, ...barkInfo };
   }
   if (action === 'updated' || action === 'update') {
     const list = await findBookingsByPhone(phone, env, cfg);
@@ -743,7 +751,7 @@ async function saveSmsFromAi(ai, env, cfg, phone = '') {
     ai.address, ai.mobile && `📱 ${ai.mobile}`, ai.vehicle && `🚗 ${ai.vehicle}`, ai.ai_notes && `📝 ${ai.ai_notes}`,
   ].filter(Boolean);
   if (overlaps.length) lines.push(overlapLine(overlaps).trim());
-  await barkBooking(env, `📅 SMS Booking added: ${name}`, lines.join('\n'), '', t.label);
+  return { bark_title: `📅 SMS Booking added: ${name}`, bark_body: lines.join('\n'), bark_copy: t.label };
 }
 
 function arrayBufferToBase64(buffer) {

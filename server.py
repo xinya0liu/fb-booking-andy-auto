@@ -324,13 +324,31 @@ def scan_keywords():
                             except Exception as se:
                                 print(f"SEND FAILED for {phone}: {se}\nReply was: {reply}", flush=True)
                         time_label = result.get("time_label", "")
+                        bark_title = result.get("bark_title", "")
+                        bark_body = result.get("bark_body", "")
+                        bark_copy = result.get("bark_copy", "")
                         if time_label and action == 'confirmed':
+                            contact_ok = False
                             try:
                                 full_name = time_label + (" " + contact_name if contact_name else "")
                                 save_contact(phone, full_name)
                                 print(f"Contact saved: {phone} → '{full_name}'", flush=True)
+                                contact_ok = True
                             except Exception as ce:
                                 print(f"Save contact failed for {phone}: {ce}", flush=True)
+                            if bark_title:
+                                contact_line = "✅ Contact saved" if contact_ok else "❌ Contact save failed"
+                                final_body = bark_body + ("\n" + contact_line if bark_body else contact_line)
+                                try:
+                                    bark_req = urllib.request.Request(
+                                        f"{WORKER}/send-bark?secret={s}",
+                                        data=json.dumps({"title": bark_title, "body": final_body, "copy": bark_copy}).encode(),
+                                        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                                        method="POST"
+                                    )
+                                    urllib.request.urlopen(bark_req, timeout=10)
+                                except Exception as be:
+                                    print(f"Bark send failed: {be}", flush=True)
                 except urllib.error.HTTPError as e:
                     # Worker returned 4xx/5xx — permanent failure, skip this message
                     print(f"Worker error {e.code} for {phone}: {e.read().decode('utf-8', errors='replace')[:200]}", flush=True)
