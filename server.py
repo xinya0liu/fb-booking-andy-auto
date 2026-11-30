@@ -232,7 +232,7 @@ def save_contact(phone, name):
     end if
     save
 end tell'''
-    subprocess.run(["osascript", "-e", script], check=True, timeout=30)
+    subprocess.run(["osascript", "-e", script], check=True, timeout=30, stdout=subprocess.DEVNULL)
 
 def send_imessage(phone, text, service='iMessage'):
     e164 = to_e164(phone)
@@ -244,7 +244,7 @@ def send_imessage(phone, text, service='iMessage'):
         set svc to 1st service whose service type = {svc_type}
         send "{as_str}" to buddy "{e164}" of svc
     end tell'''
-    subprocess.run(["osascript", "-e", script], check=True, timeout=30)
+    subprocess.run(["osascript", "-e", script], check=True, timeout=30, stdout=subprocess.DEVNULL)
 
 def scan_keywords():
     last_rowid = load_last_rowid()
