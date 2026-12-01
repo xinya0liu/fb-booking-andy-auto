@@ -202,6 +202,10 @@ export default {
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return bookingsUnpaidHandler(env, url);
     }
+    if (url.pathname === '/api/revenue' && req.method === 'GET' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return revenueHandler(env, url);
+    }
     // Record a deposit for a repair job without touching the main payment/status.
     if (url.pathname === '/api/bookings/deposit' && req.method === 'POST' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
@@ -2993,13 +2997,14 @@ async function bookingsDepositHandler(req, url, env) {
     ? body.deposit_method : null;
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare(
-    `INSERT INTO bookings_meta (calendar_uid, deposit_amount, deposit_method, updated_at)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO bookings_meta (calendar_uid, deposit_amount, deposit_method, deposit_paid_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(calendar_uid) DO UPDATE SET
        deposit_amount = excluded.deposit_amount,
        deposit_method = excluded.deposit_method,
+       deposit_paid_at = excluded.deposit_paid_at,
        updated_at = excluded.updated_at`
-  ).bind(uid, depositAmount, depositMethod, now).run();
+  ).bind(uid, depositAmount, depositMethod, now, now).run();
   return jsonResponse({ ok: true });
 }
 
@@ -3097,6 +3102,29 @@ function normalisePhone(raw) {
   if (!digits) return '';
   if (digits.startsWith('61') && digits.length >= 11) return '0' + digits.slice(2);
   return digits;
+}
+
+// Revenue by payment date — sums actual_amount (by paid_at) and deposit_amount
+// (by deposit_paid_at) that fall on the requested date, regardless of service date.
+async function revenueHandler(env, url) {
+  if (!env.DB) return jsonResponse({ collected_cents: 0 });
+  const cfg = config(env);
+  const dateParam = url.searchParams.get('date');
+  if (!dateParam || !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+    return jsonResponse({ error: 'date required (YYYY-MM-DD)' }, 400);
+  }
+  const [y, m, d] = dateParam.split('-').map(Number);
+  const dayStartMs = zonedToUtc(`${y}-${pad(m)}-${pad(d)}T00:00:00`, cfg.tz);
+  const dayEndMs   = zonedToUtc(`${y}-${pad(m)}-${pad(d)}T23:59:59`, cfg.tz);
+  const { results } = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at <= ? AND status IN ('done','partial') AND payment_method != 'unpaid' THEN COALESCE(actual_amount,0) ELSE 0 END), 0) AS actual_cents,
+       COALESCE(SUM(CASE WHEN deposit_paid_at >= ? AND deposit_paid_at <= ? THEN COALESCE(deposit_amount,0) ELSE 0 END), 0) AS deposit_cents
+     FROM bookings_meta
+     WHERE status != 'cancelled' OR status IS NULL`
+  ).bind(dayStartMs, dayEndMs, dayStartMs, dayEndMs).all();
+  const row = results[0] || {};
+  return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) });
 }
 
 // Pull all VEVENTs in a date window (default ~1 year back, 400d forward), parse
