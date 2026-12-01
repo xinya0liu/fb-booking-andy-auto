@@ -3114,15 +3114,16 @@ async function revenueHandler(env, url) {
     return jsonResponse({ error: 'date required (YYYY-MM-DD)' }, 400);
   }
   const [y, m, d] = dateParam.split('-').map(Number);
-  const dayStartMs = zonedToUtc(`${y}-${pad(m)}-${pad(d)}T00:00:00`, cfg.tz);
-  const dayEndMs   = zonedToUtc(`${y}-${pad(m)}-${pad(d)}T23:59:59`, cfg.tz);
+  // paid_at and deposit_paid_at are stored in seconds; zonedToUtc returns ms.
+  const dayStartSec = Math.floor(zonedToUtc(`${y}-${pad(m)}-${pad(d)}T00:00:00`, cfg.tz) / 1000);
+  const dayEndSec   = Math.floor(zonedToUtc(`${y}-${pad(m)}-${pad(d)}T23:59:59`, cfg.tz) / 1000);
   const { results } = await env.DB.prepare(
     `SELECT
        COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at <= ? AND status IN ('done','partial') AND payment_method != 'unpaid' THEN COALESCE(actual_amount,0) ELSE 0 END), 0) AS actual_cents,
        COALESCE(SUM(CASE WHEN deposit_paid_at >= ? AND deposit_paid_at <= ? THEN COALESCE(deposit_amount,0) ELSE 0 END), 0) AS deposit_cents
      FROM bookings_meta
      WHERE status != 'cancelled' OR status IS NULL`
-  ).bind(dayStartMs, dayEndMs, dayStartMs, dayEndMs).all();
+  ).bind(dayStartSec, dayEndSec, dayStartSec, dayEndSec).all();
   const row = results[0] || {};
   return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) });
 }
