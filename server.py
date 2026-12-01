@@ -324,13 +324,15 @@ def scan_keywords():
                             except Exception as se:
                                 print(f"SEND FAILED for {phone}: {se}\nReply was: {reply}", flush=True)
                         time_label = result.get("time_label", "")
+                        ai_name = result.get("ai_name", "")
                         bark_title = result.get("bark_title", "")
                         bark_body = result.get("bark_body", "")
                         bark_copy = result.get("bark_copy", "")
                         if time_label and action == 'confirmed':
                             contact_ok = False
                             try:
-                                full_name = time_label + (" " + contact_name if contact_name else "")
+                                name_suffix = ai_name or contact_name
+                                full_name = time_label + (" " + name_suffix if name_suffix else "")
                                 save_contact(phone, full_name)
                                 print(f"Contact saved: {phone} → '{full_name}'", flush=True)
                                 contact_ok = True

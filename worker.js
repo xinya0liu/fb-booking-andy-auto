@@ -306,8 +306,8 @@ export default {
       if (!conversation) return new Response(JSON.stringify({ error: 'no conversation' }), { status: 400, headers: { 'content-type': 'application/json' } });
       const cfg = config(env);
       try {
-        const { reply, time_label, bark_title, bark_body, bark_copy } = await doKeywordBooking(conversation, phone, action, env, cfg, contactName);
-        return new Response(JSON.stringify({ ok: true, reply, time_label, bark_title, bark_body, bark_copy }), { headers: { 'content-type': 'application/json' } });
+        const { reply, time_label, ai_name, bark_title, bark_body, bark_copy } = await doKeywordBooking(conversation, phone, action, env, cfg, contactName);
+        return new Response(JSON.stringify({ ok: true, reply, time_label, ai_name, bark_title, bark_body, bark_copy }), { headers: { 'content-type': 'application/json' } });
       } catch (e) {
         console.error('imessage-keyword error', e);
         await bark(env, `⚠️ iMessage keyword failed`, e.message, '');
@@ -592,7 +592,7 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
       const eclock = `${eh % 12 || 12}${ai.end.min ? ':' + pad(ai.end.min) : ''}${eh < 12 ? 'am' : 'pm'}`;
       when += ` – ${eclock}`;
     }
-    return { reply: `✅ Andy Auto AC Regas\nTime: ${when}\nSee you then!`, time_label: when, ...barkInfo };
+    return { reply: `✅ Andy Auto AC Regas\nTime: ${when}\nSee you then!`, time_label: when, ai_name: ai.name || '', ...barkInfo };
   }
   if (action === 'updated' || action === 'update') {
     const list = await findBookingsByPhone(phone, env, cfg);
