@@ -1682,6 +1682,29 @@ async function printPage(env, origin, dateParam = '') {
     target = { y: tom.getFullYear(), m: tom.getMonth() + 1, d: tom.getDate() };
   }
   const bookings = await findTomorrowBookings(env, cfg, { target });
+  // Carry over undone tasks from the past 14 days.
+  {
+    const cal = await calendarUrl(env);
+    const dayStartMs = zonedToUtc(`${target.y}-${pad(target.m)}-${pad(target.d)}T00:00:00`, cfg.tz);
+    const pr = await dav(env, 'REPORT', cal, {
+      depth: 1,
+      body: `${XML_HEAD}<c:calendar-query ${NS}><d:prop><c:calendar-data/></d:prop>` +
+        `<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">` +
+        `<c:time-range start="${utcStamp(dayStartMs - 14 * 864e5)}" end="${utcStamp(dayStartMs)}"/>` +
+        `</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`,
+    });
+    for (const resp of xmlAll(pr.text, 'response')) {
+      const ics = xmlText(xmlOne(resp, 'calendar-data'));
+      if (!ics.includes('BEGIN:VEVENT')) continue;
+      const e = parseEvent(ics, cfg.tz);
+      if (!e.startMs) continue;
+      if (!/^Task:\s*yes/im.test(e.description || '')) continue;
+      if (/^Task-done:\s*yes/im.test(e.description || '')) continue;
+      const orig = localParts(e.startMs, cfg.tz);
+      e.carry_over_from = `${WD_SHORT[dowOf(orig)]} ${orig.d}/${orig.m}`;
+      bookings.unshift(e);
+    }
+  }
   const targetDate = new Date(target.y, target.m - 1, target.d);
   const dateStr = `${WD_LONG[targetDate.getDay()]} ${target.d}/${target.m}/${target.y}`;
   const isToday = target.y === today.y && target.m === today.m && target.d === today.d;
@@ -1702,11 +1725,13 @@ async function printPage(env, origin, dateParam = '') {
     if (isTask) {
       bookingData.push(null); // keep index alignment with BOOKINGS array
       const taskName = (e.summary || '').trim();
-      return `<tr class="task-row">
+      const fromBadge = e.carry_over_from
+        ? ` <span class="carry-from">↩ ${e.carry_over_from}</span>` : '';
+      return `<tr class="task-row${e.carry_over_from ? ' task-carryover' : ''}">
         <td class="n">${i + 1}</td>
         <td class="src"><span class="badge-task">Task</span></td>
         <td class="time">${clock}</td>
-        <td class="task-name" colspan="7">${taskName}</td>
+        <td class="task-name" colspan="7">${taskName}${fromBadge}</td>
       </tr>`;
     }
 
@@ -1851,6 +1876,8 @@ async function printPage(env, origin, dateParam = '') {
   .badge-task { background: #fef3dc; color: #7a4a00; border: 1px solid #e0a040; }
   tr.task-row { background: #fffdf5; }
   tr.task-row td.task-name { font-style: italic; color: #555; }
+  tr.task-carryover { background: #fff3e0; }
+  tr.task-carryover td.task-name .carry-from { font-size: 0.75em; color: #b06000; margin-left: 8px; font-style: normal; }
   td.time { white-space: nowrap; font-weight: bold; font-size: 1.05em; }
   td.svc { max-width: 210px; word-break: break-word; }
   td.svc .svc-notes { font-size: 0.82em; margin-top: 3px; line-height: 1.25; }
@@ -2874,15 +2901,15 @@ async function bookingsJsonHandler(env, url) {
   const isToday = target.y === today.y && target.m === today.m && target.d === today.d;
   const events = await findTomorrowBookings(env, cfg, { target });
 
-  // Roll over undeleted tasks from the past 14 days into today's view.
-  if (isToday) {
+  // Roll over undone tasks from the past 14 days into this day's view.
+  {
     const cal = await calendarUrl(env);
-    const todayStartMs = zonedToUtc(`${target.y}-${pad(target.m)}-${pad(target.d)}T00:00:00`, cfg.tz);
+    const dayStartMs = zonedToUtc(`${target.y}-${pad(target.m)}-${pad(target.d)}T00:00:00`, cfg.tz);
     const pr = await dav(env, 'REPORT', cal, {
       depth: 1,
       body: `${XML_HEAD}<c:calendar-query ${NS}><d:prop><c:calendar-data/></d:prop>` +
         `<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">` +
-        `<c:time-range start="${utcStamp(todayStartMs - 14 * 864e5)}" end="${utcStamp(todayStartMs)}"/>` +
+        `<c:time-range start="${utcStamp(dayStartMs - 14 * 864e5)}" end="${utcStamp(dayStartMs)}"/>` +
         `</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`,
     });
     for (const resp of xmlAll(pr.text, 'response')) {
@@ -2892,6 +2919,8 @@ async function bookingsJsonHandler(env, url) {
       if (!e.startMs) continue;
       if (!/^Task:\s*yes/im.test(e.description || '')) continue;
       if (/^Task-done:\s*yes/im.test(e.description || '')) continue;
+      const orig = localParts(e.startMs, cfg.tz);
+      e.carry_over_from = `${WD_SHORT[dowOf(orig)]} ${orig.d}/${orig.m}`;
       events.push(e);
     }
   }
@@ -2944,6 +2973,7 @@ async function bookingsJsonHandler(env, url) {
       ai_notes: aiNotes,
       notes: userNotes,
       parent_uid: parentUid || null,
+      carry_over_from: e.carry_over_from || null,
       meta: metaMap[e.uid] || null,
     };
   });
