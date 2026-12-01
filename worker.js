@@ -3120,7 +3120,7 @@ async function revenueHandler(env, url) {
   const { results } = await env.DB.prepare(
     `SELECT
        COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at <= ? AND status IN ('done','partial') AND payment_method != 'unpaid' THEN COALESCE(actual_amount,0) ELSE 0 END), 0) AS actual_cents,
-       COALESCE(SUM(CASE WHEN deposit_amount IS NOT NULL AND COALESCE(deposit_paid_at, updated_at) >= ? AND COALESCE(deposit_paid_at, updated_at) <= ? THEN COALESCE(deposit_amount,0) ELSE 0 END), 0) AS deposit_cents
+       COALESCE(SUM(CASE WHEN deposit_amount IS NOT NULL AND deposit_paid_at >= ? AND deposit_paid_at <= ? THEN COALESCE(deposit_amount,0) ELSE 0 END), 0) AS deposit_cents
      FROM bookings_meta
      WHERE status != 'cancelled' OR status IS NULL`
   ).bind(dayStartSec, dayEndSec, dayStartSec, dayEndSec).all();
