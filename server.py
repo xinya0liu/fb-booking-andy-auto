@@ -172,10 +172,7 @@ def clean_contact_name(name):
     return cleaned
 
 def get_contact_name(phone):
-    digits = re.sub(r'[^\d]', '', phone)
-    core = digits[-9:] if len(digits) >= 9 else digits
-    if not core:
-        return ''
+    is_email = '@' in phone
     db_paths = glob.glob(os.path.expanduser(
         '~/Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb'
     ))
@@ -183,19 +180,40 @@ def get_contact_name(phone):
         try:
             con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
             cur = con.cursor()
-            cur.execute('''
-                SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZNAME, p.ZFULLNUMBER
-                FROM ZABCDPHONENUMBER p
-                JOIN ZABCDRECORD r ON p.ZOWNER = r.Z_PK
-            ''')
-            for first, last, zname, ph in cur.fetchall():
-                ph_digits = re.sub(r'[^\d]', '', ph or '')
-                if core in ph_digits:
+            if is_email:
+                cur.execute('''
+                    SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZNAME
+                    FROM ZABCDEMAILADDRESS e
+                    JOIN ZABCDRECORD r ON e.ZOWNER = r.Z_PK
+                    WHERE lower(e.ZADDRESS) = lower(?)
+                ''', (phone,))
+                row = cur.fetchone()
+                if row:
+                    first, last, zname = row
                     parts = [x for x in [first, last] if x]
                     name = ' '.join(parts) or zname or ''
                     if name:
                         con.close()
                         return name
+            else:
+                digits = re.sub(r'[^\d]', '', phone)
+                core = digits[-9:] if len(digits) >= 9 else digits
+                if not core:
+                    con.close()
+                    continue
+                cur.execute('''
+                    SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZNAME, p.ZFULLNUMBER
+                    FROM ZABCDPHONENUMBER p
+                    JOIN ZABCDRECORD r ON p.ZOWNER = r.Z_PK
+                ''')
+                for first, last, zname, ph in cur.fetchall():
+                    ph_digits = re.sub(r'[^\d]', '', ph or '')
+                    if core in ph_digits:
+                        parts = [x for x in [first, last] if x]
+                        name = ' '.join(parts) or zname or ''
+                        if name:
+                            con.close()
+                            return name
             con.close()
         except Exception:
             pass
@@ -203,17 +221,36 @@ def get_contact_name(phone):
 
 def save_contact(phone, name):
     """Create or update a macOS Contacts entry for phone with the given name."""
-    e164 = to_e164(phone)
-    digits = re.sub(r'[^\d]', '', e164)
-    core = digits[-9:] if len(digits) >= 9 else digits
     safe_name = name.replace('\\', '\\\\').replace('"', '\\"')
-    safe_e164 = e164.replace('"', '\\"')
-    # Use LaunchServices to start Contacts — more reliable than AppleScript
-    # `launch` inside a daemon context (no GUI session) because open -b goes
-    # through the proper LaunchServices path. No-op if already running.
     subprocess.run(["open", "-b", "com.apple.AddressBook"], check=False)
     time.sleep(1)
-    script = f'''tell application "Contacts"
+    if '@' in phone:
+        safe_handle = phone.replace('"', '\\"')
+        script = f'''tell application "Contacts"
+    set found to false
+    repeat with p in (every person)
+        repeat with e in (emails of p)
+            if value of e contains "{safe_handle}" then
+                set first name of p to "{safe_name}"
+                set last name of p to ""
+                set found to true
+                exit repeat
+            end if
+        end repeat
+        if found then exit repeat
+    end repeat
+    if not found then
+        set np to make new person with properties {{first name: "{safe_name}"}}
+        make new email at end of emails of np with properties {{label:"iMessage", value:"{safe_handle}"}}
+    end if
+    save
+end tell'''
+    else:
+        e164 = to_e164(phone)
+        digits = re.sub(r'[^\d]', '', e164)
+        core = digits[-9:] if len(digits) >= 9 else digits
+        safe_e164 = e164.replace('"', '\\"')
+        script = f'''tell application "Contacts"
     set found to false
     repeat with p in (every person)
         repeat with ph in (phones of p)
@@ -235,14 +272,15 @@ end tell'''
     subprocess.run(["osascript", "-e", script], check=True, timeout=30, stdout=subprocess.DEVNULL)
 
 def send_imessage(phone, text, service='iMessage'):
-    e164 = to_e164(phone)
+    # Email-based iMessage handles must not go through to_e164
+    handle = phone if '@' in phone else to_e164(phone)
     # AppleScript can't handle json \uXXXX or \n escapes — build string manually
     parts = [p.replace('"', '" & quote & "') for p in text.split('\n')]
     as_str = '" & return & "'.join(parts)
     svc_type = 'SMS' if service and service.upper() == 'SMS' else 'iMessage'
     script = f'''tell application "Messages"
         set svc to 1st service whose service type = {svc_type}
-        send "{as_str}" to buddy "{e164}" of svc
+        send "{as_str}" to buddy "{handle}" of svc
     end tell'''
     subprocess.run(["osascript", "-e", script], check=True, timeout=30, stdout=subprocess.DEVNULL)
 
