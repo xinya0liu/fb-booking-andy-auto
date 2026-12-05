@@ -2993,7 +2993,8 @@ async function bookingsSearchHandler(env, url) {
   const q = (url.searchParams.get('q') || '').trim().toLowerCase();
   const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10)));
 
-  const all = await fetchBookingsInWindow(env, cfg, 365, 400);
+  const daysBack = Math.ceil((Date.now() - HISTORY_START_MS) / 864e5);
+  const all = await fetchBookingsInWindow(env, cfg, daysBack, 400);
   const matches = q
     ? all.filter(b => {
         const haystack = [
@@ -3161,6 +3162,9 @@ async function revenueHandler(env, url) {
 // Pull all VEVENTs in a date window (default ~1 year back, 400d forward), parse
 // into booking-shape objects, join bookings_meta by UID. Used by customers list
 // and customer detail. Returns one array of enriched bookings.
+// Earliest date we ever stored a booking — used as the floor for history queries.
+const HISTORY_START_MS = Date.UTC(2016, 9, 1); // 1 Oct 2016
+
 async function fetchBookingsInWindow(env, cfg, daysBack = 365, daysForward = 400) {
   const cal = await calendarUrl(env);
   const now = Date.now();
@@ -3233,7 +3237,8 @@ async function fetchBookingsInWindow(env, cfg, daysBack = 365, daysForward = 400
 async function customersHandler(env, url) {
   const cfg = config(env);
   const phoneParam = url.searchParams.get('phone') || '';
-  const all = await fetchBookingsInWindow(env, cfg, 365, 400);
+  const daysBack = Math.ceil((Date.now() - HISTORY_START_MS) / 864e5);
+  const all = await fetchBookingsInWindow(env, cfg, daysBack, 400);
   const seenMs = Date.now();
 
   if (phoneParam) {
