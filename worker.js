@@ -181,6 +181,10 @@ export default {
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return bookingsJsonHandler(env, url);
     }
+    if (url.pathname === '/api/bookings/week' && req.method === 'GET' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return bookingsWeekHandler(env, url);
+    }
     // Admin manual booking creation (fb-booking-admin "+ New booking" / Follow-up).
     if (url.pathname === '/api/bookings/create' && req.method === 'POST' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
@@ -2984,6 +2988,111 @@ async function bookingsJsonHandler(env, url) {
   });
 }
 
+// /api/bookings/week?start=YYYY-MM-DD — single CalDAV REPORT for 7 days.
+// Returns { start, days: [{ date, count, bookings }] }.
+async function bookingsWeekHandler(env, url) {
+  const cfg = config(env);
+  const today = todayInTz(cfg.tz);
+  const startParam = url.searchParams.get('start') || '';
+  let startDate;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(startParam)) {
+    const [y, m, d] = startParam.split('-').map(Number);
+    startDate = { y, m, d };
+  } else {
+    startDate = { y: today.y, m: today.m, d: today.d };
+  }
+  const startMs = zonedToUtc(startDate.y + '-' + pad(startDate.m) + '-' + pad(startDate.d) + 'T00:00:00', cfg.tz);
+  const endMs = startMs + 7 * 864e5;
+  const cal = await calendarUrl(env);
+  const r = await dav(env, 'REPORT', cal, {
+    depth: 1,
+    body: XML_HEAD + '<c:calendar-query ' + NS + '><d:prop><c:calendar-data/></d:prop>' +
+      '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">' +
+      '<c:time-range start="' + utcStamp(startMs) + '" end="' + utcStamp(endMs) + '"/>' +
+      '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>',
+  });
+  const events = [];
+  for (const resp of xmlAll(r.text, 'response')) {
+    const ics = xmlText(xmlOne(resp, 'calendar-data'));
+    if (!ics.includes('BEGIN:VEVENT')) continue;
+    const e = parseEvent(ics, cfg.tz);
+    if (!e.startMs) continue;
+    events.push(e);
+  }
+  const uids = events.map(e => e.uid).filter(Boolean);
+  const metaMap = {};
+  if (uids.length && env.DB) {
+    const chunks = [];
+    for (let i = 0; i < uids.length; i += 90) chunks.push(uids.slice(i, i + 90));
+    for (const chunk of chunks) {
+      const ph = chunk.map(() => '?').join(',');
+      const { results } = await env.DB.prepare(
+        'SELECT * FROM bookings_meta WHERE calendar_uid IN (' + ph + ')'
+      ).bind(...chunk).all();
+      for (const mr of results) metaMap[mr.calendar_uid] = mr;
+    }
+  }
+  const enriched = events.map(e => {
+    const desc = e.description || '';
+    const isTask = /^Task:\s*yes/im.test(desc);
+    const taskDone = isTask && /^Task-done:\s*yes/im.test(desc);
+    const summaryParsed = parseSummaryFields(e.summary || '');
+    const descService = desc.match(/^Service:\s*(.+)$/im)?.[1]?.trim() || '';
+    const service = summaryParsed.service || descService || e.service || '';
+    const price = summaryParsed.price || e.price || '';
+    const vehicle = desc.match(/^Vehicle:\s*(.+)$/im)?.[1]?.trim()
+      || summaryParsed.vehicle || e.vehicle || '';
+    const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
+    const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
+    const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const p = localParts(e.startMs, cfg.tz);
+    const clock = (p.h % 12 || 12) + ':' + pad(p.min) + (p.h < 12 ? 'am' : 'pm');
+    const priceNum = parseInt(String(price).replace(/[^\d]/g, ''), 10);
+    const durationMin = e.startMs && e.endMs ? Math.round((e.endMs - e.startMs) / 60000) : null;
+    return {
+      uid: e.uid || '',
+      type: isTask ? 'task' : 'booking',
+      task_done: taskDone || false,
+      psid: e.psid || '',
+      source: e.psid ? 'fb' : 'sms',
+      time: clock,
+      start_ms: e.startMs,
+      end_ms: e.endMs,
+      duration_min: durationMin,
+      name: isTask ? (e.summary || '').trim() : (e.name || '').trim(),
+      phone: mobile,
+      service,
+      price,
+      quoted_cents: priceNum > 0 ? priceNum * 100 : 0,
+      vehicle,
+      address: e.location || '',
+      ai_notes: aiNotes,
+      notes: userNotes,
+      meta: metaMap[e.uid] || null,
+    };
+  });
+  const daysMap = new Map();
+  for (let i = 0; i < 7; i++) {
+    const dMs = startMs + i * 864e5;
+    const p = localParts(dMs, cfg.tz);
+    const iso = p.y + '-' + pad(p.m) + '-' + pad(p.d);
+    daysMap.set(iso, []);
+  }
+  for (const b of enriched) {
+    const p = localParts(b.start_ms, cfg.tz);
+    const iso = p.y + '-' + pad(p.m) + '-' + pad(p.d);
+    if (daysMap.has(iso)) daysMap.get(iso).push(b);
+  }
+  for (const arr of daysMap.values()) arr.sort((a, b) => a.start_ms - b.start_ms);
+  const days = [...daysMap.entries()].map(([date, bookings]) => ({
+    date,
+    count: bookings.length,
+    bookings,
+  }));
+  return jsonResponse({ start: startDate.y + '-' + pad(startDate.m) + '-' + pad(startDate.d), days });
+}
+
 // /api/bookings/search?q=... — case-insensitive substring across the
 // customer-facing fields of every booking in the stored window. Returns
 // newest-first, capped at ?limit= (default 100). Empty q returns [] rather
@@ -2993,9 +3102,10 @@ async function bookingsSearchHandler(env, url) {
   const q = (url.searchParams.get('q') || '').trim().toLowerCase();
   const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10)));
 
+  const month = (url.searchParams.get('month') || '').trim();
   const daysBack = Math.ceil((Date.now() - HISTORY_START_MS) / 864e5);
   const all = await fetchBookingsInWindow(env, cfg, daysBack, 400);
-  const matches = q
+  let matches = q
     ? all.filter(b => {
         const haystack = [
           b.name, b.phone, b.vehicle, b.address, b.service,
@@ -3003,12 +3113,20 @@ async function bookingsSearchHandler(env, url) {
         return haystack.includes(q);
       })
     : all.slice();
+  if (month) {
+    matches = matches.filter(b => {
+      if (!b.start_ms) return false;
+      const p = localParts(b.start_ms, cfg.tz);
+      return p.y + '-' + pad(p.m) === month;
+    });
+  }
   matches.sort((a, b) => b.start_ms - a.start_ms);
   return jsonResponse({
     q,
+    month,
     count: matches.length,
-    // Search results are capped at limit; empty q (all bookings) returns everything.
-    bookings: q ? matches.slice(0, limit) : matches,
+    // Search results are capped at limit; empty q+no-month returns everything.
+    bookings: (q || month) ? matches.slice(0, limit) : matches,
   });
 }
 
@@ -3307,7 +3425,7 @@ async function customersHandler(env, url) {
     if (b.address) g.addresses.add(b.address);
     byKey.set(b.phone_key, g);
   }
-  const customers = [...byKey.values()]
+  let customers = [...byKey.values()]
     .map(g => ({
       ...g,
       vehicles: [...g.vehicles],
@@ -3316,6 +3434,13 @@ async function customersHandler(env, url) {
     }))
     .sort((a, b) => (b.last_visit_ms || 0) - (a.last_visit_ms || 0));
 
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+  if (q) {
+    customers = customers.filter(c => {
+      const hay = [c.name, c.phone, ...c.vehicles].join('  ').toLowerCase();
+      return hay.includes(q);
+    });
+  }
   return jsonResponse({ count: customers.length, customers });
 }
 
