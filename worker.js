@@ -4211,11 +4211,12 @@ function renderPagination(pageSize) {
   const pager = document.getElementById('pager');
   const totalPages = Math.ceil(totalVehicles / pageSize);
   if (totalPages <= 1) { pager.innerHTML = ''; return; }
-  pager.innerHTML = `
-    <button onclick="goPage(${currentPage - 1})" ${currentPage <= 1 ? 'disabled' : ''}>&#8592; Prev</button>
-    <span class="page-info">Page ${currentPage} of ${totalPages} &nbsp;(${totalVehicles} total)</span>
-    <button onclick="goPage(${currentPage + 1})" ${currentPage >= totalPages ? 'disabled' : ''}>Next &#8594;</button>
-  `;
+  const prevDis = currentPage <= 1 ? ' disabled' : '';
+  const nextDis = currentPage >= totalPages ? ' disabled' : '';
+  pager.innerHTML =
+    '<button onclick="goPage(' + (currentPage - 1) + ')"'+ prevDis +'>&#8592; Prev</button>' +
+    '<span class="page-info">Page ' + currentPage + ' of ' + totalPages + ' &nbsp;(' + totalVehicles + ' total)</span>' +
+    '<button onclick="goPage(' + (currentPage + 1) + ')"'+ nextDis +'>Next &#8594;</button>';
 }
 function goPage(n) {
   const pageSize = 50;
