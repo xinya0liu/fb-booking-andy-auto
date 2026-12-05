@@ -635,8 +635,8 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
       if (!sameDate || !sameTime) {
         const duration = target.endMs - target.startMs;
         const t = buildTimes(ai.date, ai.start, ai.end, duration > 0 ? duration : cfg.minutes * 60000);
-        changes.DTSTART = [`DTSTART:${utcStamp(zonedToUtc(t.start, cfg.tz))}`];
-        changes.DTEND = [`DTEND:${utcStamp(zonedToUtc(t.end, cfg.tz))}`];
+        changes.DTSTART = ['DTSTART;TZID=' + cfg.tz + ':' + localStamp(zonedToUtc(t.start, cfg.tz), cfg.tz)];
+        changes.DTEND = ['DTEND;TZID=' + cfg.tz + ':' + localStamp(zonedToUtc(t.end, cfg.tz), cfg.tz)];
         changes.DURATION = null;
         const { y, m, d } = ai.date; const { h, min } = ai.start;
         const clock = `${h % 12 || 12}${min ? ':' + pad(min) : ''}${h < 12 ? 'am' : 'pm'}`;
@@ -737,6 +737,7 @@ async function saveSmsFromAi(ai, env, cfg, phone = '') {
     summary: buildSummary(name, ai.service, ai.price),
     location: ai.address,
     description: notes.join('\n'),
+    tz: cfg.tz,
     url: link,
     x: { psid: '', name, service: ai.service, price: ai.price,
          'X-VEH-MAKE': ai.vehicle_make || '', 'X-VEH-MODEL': ai.vehicle_model || '',
@@ -972,6 +973,7 @@ async function saveNewBooking({ env, cfg, psid, mid, name, link }, { t, service,
     endMs: zonedToUtc(t.end, cfg.tz),
     summary: buildSummary(name, service, price),
     location: address,
+    tz: cfg.tz,
     description: notes.join('\n'),
     url: link,
     x: { psid, name, service, price,
@@ -1349,8 +1351,8 @@ async function applyUpdate({ env, cfg, psid, name }, target, fields, { future = 
     t = buildTimes(date, start, w.end, duration > 0 ? duration : cfg.minutes * 60000);
     if (future) assertFuture(t, cfg);
     const startMs = zonedToUtc(t.start, cfg.tz), endMs = zonedToUtc(t.end, cfg.tz);
-    changes.DTSTART = [`DTSTART:${utcStamp(startMs)}`];
-    changes.DTEND = [`DTEND:${utcStamp(endMs)}`];
+    changes.DTSTART = ['DTSTART;TZID=' + cfg.tz + ':' + localStamp(startMs, cfg.tz)];
+    changes.DTEND = ['DTEND;TZID=' + cfg.tz + ':' + localStamp(endMs, cfg.tz)];
     changes.DURATION = null;
     changed.push('Time');
     overlaps = await findOverlaps(env, cfg, startMs, endMs, target.uid);
@@ -3499,6 +3501,7 @@ async function bookingsCreateHandler(req, env) {
     endMs: zonedToUtc(t.end, cfg.tz),
     summary: buildSummary(displayName, service, price),
     location: address,
+    tz: cfg.tz,
     description: notesLines.join('\n'),
     url: phone ? smsLink(phone) : '',
     x: { psid: '', name: displayName, service, price,
@@ -3799,8 +3802,8 @@ async function taskCreateHandler(req, env) {
     'PRODID:-//Andy Auto//Task//EN',
     'BEGIN:VEVENT',
     `UID:${uid}`,
-    `DTSTART:${utcStamp(startMs)}`,
-    `DTEND:${utcStamp(startMs + 3600000)}`,
+    'DTSTART;TZID=' + cfg.tz + ':' + localStamp(startMs, cfg.tz),
+    'DTEND;TZID=' + cfg.tz + ':' + localStamp(startMs + 3600000, cfg.tz),
     `SUMMARY:${icsEsc(String(note).trim())}`,
     'DESCRIPTION:Task: yes',
     `DTSTAMP:${utcStamp(Date.now())}`,
@@ -3987,8 +3990,8 @@ async function bookingEditHandlerInner(req, url, env) {
     const durationMs = body.duration_min ? Math.min(600, Math.max(15, +body.duration_min)) * 60000 : curDuration;
     const localIso = `${yy}-${pad(mo)}-${pad(dd)}T${pad(hh)}:${pad(mm)}`;
     const startUtc = zonedToUtc(localIso, cfg.tz);
-    changes.DTSTART = [`DTSTART:${utcStamp(startUtc)}`];
-    changes.DTEND   = [`DTEND:${utcStamp(startUtc + durationMs)}`];
+    changes.DTSTART = ['DTSTART;TZID=' + cfg.tz + ':' + localStamp(startUtc, cfg.tz)];
+    changes.DTEND   = ['DTEND;TZID=' + cfg.tz + ':' + localStamp(startUtc + durationMs, cfg.tz)];
     changes.DURATION = null;
   }
 
@@ -5020,13 +5023,13 @@ function xmlText(s) {
 
 // ---------- iCalendar（.ics 日历事件） ----------
 
-function buildEvent({ uid, startMs, endMs, summary, location, description, url, x }) {
+function buildEvent({ uid, startMs, endMs, summary, location, description, url, x, tz = 'Australia/Brisbane' }) {
   const now = utcStamp(Date.now());
   const L = [
     'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//fb-booking//Cloudflare Worker//EN', 'CALSCALE:GREGORIAN',
     'BEGIN:VEVENT',
     `UID:${uid}`, `DTSTAMP:${now}`, `CREATED:${now}`, `LAST-MODIFIED:${now}`,
-    `DTSTART:${utcStamp(startMs)}`, `DTEND:${utcStamp(endMs)}`,
+    'DTSTART;TZID=' + tz + ':' + localStamp(startMs, tz), 'DTEND;TZID=' + tz + ':' + localStamp(endMs, tz),
     `SUMMARY:${icsEsc(summary)}`,
   ];
   if (location) L.push(`LOCATION:${icsEsc(location)}`);
@@ -5172,6 +5175,7 @@ function localParts(ms, tz) {
 }
 
 function utcStamp(ms) { return new Date(ms).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'; }
+function localStamp(ms, tz) { const p = localParts(ms, tz); return p.y + pad(p.m) + pad(p.d) + 'T' + pad(p.h) + pad(p.min) + '00'; }
 
 // ================= Meta / 链接 / Bark =================
 
