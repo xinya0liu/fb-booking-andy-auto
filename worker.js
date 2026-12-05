@@ -3007,7 +3007,8 @@ async function bookingsSearchHandler(env, url) {
   return jsonResponse({
     q,
     count: matches.length,
-    bookings: matches.slice(0, limit),
+    // Search results are capped at limit; empty q (all bookings) returns everything.
+    bookings: q ? matches.slice(0, limit) : matches,
   });
 }
 
