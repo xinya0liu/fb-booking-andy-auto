@@ -3986,6 +3986,10 @@ function vehiclesAdminPage(env, origin) {
   .msg { padding: 10px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 0.9em; }
   .msg.err { background: #fee; color: #a00; border: 1px solid #f99; }
   .msg.ok { background: #efe; color: #060; border: 1px solid #9c9; }
+  #pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 14px 0 8px; flex-wrap: wrap; }
+  #pager button { padding: 8px 18px; font-size: 0.95em; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer; min-width: 44px; }
+  #pager button:disabled { opacity: 0.35; cursor: default; }
+  #pager .page-info { font-size: 0.88em; color: #555; white-space: nowrap; }
   #modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 50; align-items: center; justify-content: center; }
   #modal.open { display: flex; }
   #modal-box { background: #fff; border-radius: 10px; padding: 20px 22px; width: 90%; max-width: 480px; max-height: 90vh; overflow-y: auto; }
@@ -4011,6 +4015,7 @@ function vehiclesAdminPage(env, origin) {
   <button class="btn" onclick="openAdd()">+ Add vehicle</button>
 </div>
 <div id="tbl"></div>
+<div id="pager"></div>
 
 <div id="modal" onclick="if(event.target===this)closeModal()">
   <div id="modal-box">
@@ -4055,7 +4060,8 @@ const PRICES_API = '${origin}/refrigerant-prices?secret=' + SECRET;
 let currentRows = [];
 let currentPrices = {};
 let debounceTimer, priceSaveTimer;
-function debouncedLoad() { clearTimeout(debounceTimer); debounceTimer = setTimeout(load, 220); }
+let currentPage = 1, totalVehicles = 0;
+function debouncedLoad() { currentPage = 1; clearTimeout(debounceTimer); debounceTimer = setTimeout(load, 220); }
 
 async function loadPrices() {
   try {
@@ -4119,10 +4125,13 @@ async function load() {
   const params = [];
   if (text) params.push('q=' + encodeURIComponent(text));
   if (year) params.push('year=' + encodeURIComponent(year));
-  const r = await fetch(API + (params.length ? '&' + params.join('&') : ''));
+  params.push('page=' + currentPage);
+  const r = await fetch(API + '&' + params.join('&'));
   const data = await r.json();
   currentRows = data.vehicles || [];
+  totalVehicles = data.total || 0;
   render();
+  renderPagination(data.pageSize || 50);
 }
 const expandedGroups = new Set();
 function render() {
@@ -4198,6 +4207,23 @@ function render() {
   </tr></thead><tbody>\${rowsHtml.join('')}</tbody></table>\`;
 }
 
+function renderPagination(pageSize) {
+  const pager = document.getElementById('pager');
+  const totalPages = Math.ceil(totalVehicles / pageSize);
+  if (totalPages <= 1) { pager.innerHTML = ''; return; }
+  pager.innerHTML = `
+    <button onclick="goPage(${currentPage - 1})" ${currentPage <= 1 ? 'disabled' : ''}>&#8592; Prev</button>
+    <span class="page-info">Page ${currentPage} of ${totalPages} &nbsp;(${totalVehicles} total)</span>
+    <button onclick="goPage(${currentPage + 1})" ${currentPage >= totalPages ? 'disabled' : ''}>Next &#8594;</button>
+  `;
+}
+function goPage(n) {
+  const pageSize = 50;
+  const totalPages = Math.ceil(totalVehicles / pageSize);
+  currentPage = Math.max(1, Math.min(n, totalPages));
+  load();
+  document.getElementById('tbl').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
 function toggleGroup(key) {
   if (expandedGroups.has(key)) expandedGroups.delete(key);
   else expandedGroups.add(key);
