@@ -4454,6 +4454,18 @@ async function vehiclesApi(req, env) {
   const url = new URL(req.url);
   const id = url.searchParams.get('id');
 
+  if (req.method === 'GET' && id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId)) return jsonResponse({ error: 'invalid id' }, 400);
+    const { results } = await env.DB.prepare('SELECT * FROM vehicles WHERE id = ?').bind(numId).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    const v = results[0];
+    const { results: related } = await env.DB.prepare(
+      'SELECT * FROM vehicles WHERE make = ? COLLATE NOCASE AND model = ? COLLATE NOCASE AND id != ? ORDER BY year_start'
+    ).bind(v.make, v.model, numId).all();
+    return jsonResponse({ vehicle: v, related });
+  }
+
   if (req.method === 'GET') {
     const q = (url.searchParams.get('q') || '').trim();
     const yearParam = url.searchParams.get('year');
