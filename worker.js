@@ -5403,7 +5403,7 @@ async function syncPartCalEvent(env, part, repairJob) {
   const name = repairJob.customer_name || repairJob.customer_phone;
   const desc = [
     name, repairJob.vehicle, repairJob.rego ? `Rego: ${repairJob.rego}` : '',
-  ].filter(Boolean).join('\\n');
+  ].filter(Boolean).join('\n');
 
   const startMs = zonedToUtc(`${part.action_date}T09:00`, cfg.tz);
   const endMs   = startMs + 30 * 60 * 1000;
@@ -5431,11 +5431,20 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
   const name = repairJob.customer_name || repairJob.customer_phone;
   const label = type.charAt(0).toUpperCase() + type.slice(1);
   const summary = `${label}: ${repairJob.vehicle || name}${repairJob.rego ? ' · ' + repairJob.rego : ''}`;
+  const q = repairJob.quote_cents || 0;
+  const dep = repairJob.deposit_cents || 0;
+  const bal = Math.max(0, q - dep);
+  const finLine = [
+    q ? `Quote: $${(q/100).toFixed(0)}` : '',
+    dep ? `Deposit: $${(dep/100).toFixed(0)}${repairJob.deposit_method ? ' ' + repairJob.deposit_method : ''}` : '',
+    (q && dep) ? `Balance: $${(bal/100).toFixed(0)}` : '',
+  ].filter(Boolean).join('  ');
   const desc = [
     repairJob.description,
     repairJob.rego ? `Rego: ${repairJob.rego}` : '',
-    repairJob.quote_cents ? `Quote: $${(repairJob.quote_cents / 100).toFixed(0)}` : '',
-  ].filter(Boolean).join('\\n');
+    finLine,
+    repairJob.customer_phone ? `sms:${repairJob.customer_phone}` : (repairJob.customer_name || ''),
+  ].filter(Boolean).join('\n');
   const startMs = zonedToUtc(`${date}T${startTime}`, cfg.tz);
   const endMs   = zonedToUtc(`${date}T${endTime}`,   cfg.tz);
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
