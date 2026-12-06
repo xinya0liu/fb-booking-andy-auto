@@ -3311,8 +3311,14 @@ async function revenueHandler(env, url) {
      FROM bookings_meta
      WHERE status != 'cancelled' OR status IS NULL`
   ).bind(startSec, endSec, startSec, endSec).all();
+  const { results: repairResults } = await env.DB.prepare(
+    `SELECT COALESCE(SUM(final_payment_cents), 0) AS final_cents
+     FROM repair_jobs
+     WHERE final_paid_at >= ? AND final_paid_at <= ? AND final_payment_cents > 0`
+  ).bind(startSec, endSec).all();
   const row = results[0] || {};
-  return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) });
+  const finalCents = repairResults[0]?.final_cents || 0;
+  return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) + finalCents });
 }
 
 // Pull all VEVENTs in a date window (default ~1 year back, 400d forward), parse
@@ -5483,9 +5489,9 @@ async function repairsHandler(req, url, env) {
         `SELECT DISTINCT rj.*
          FROM repair_jobs rj
          LEFT JOIN repair_parts rp ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
-         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ?
+         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ? OR rj.final_paid_at_date = ?
          ORDER BY rj.updated_at DESC`
-      ).bind(date, date, date, date).all();
+      ).bind(date, date, date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
@@ -5570,13 +5576,20 @@ async function repairByIdHandler(req, url, env) {
     const cur = existing[0];
     const stage = body.stage ?? cur.stage;
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
+    const newFinalCents = body.final_payment_cents ?? cur.final_payment_cents ?? 0;
+    const isFirstPayment = newFinalCents > 0 && !cur.final_paid_at;
+    const { y: fy, m: fm, d: fd } = todayInTz(cfg.tz);
+    const finalPaidAt = isFirstPayment ? Math.floor(Date.now() / 1000) : (cur.final_paid_at ?? null);
+    const finalPaidAtDate = isFirstPayment ? (fy + '-' + pad(fm) + '-' + pad(fd)) : (cur.final_paid_at_date ?? null);
     await env.DB.prepare(
       `UPDATE repair_jobs SET
        customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
        deposit_cents=?,deposit_method=?,deposit_at=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,
        dropoff_date=?,dropoff_note=?,dropoff_time=?,
        pickup_date=?,pickup_note=?,pickup_time=?,
-       repair_date=?,repair_note=?,repair_start_time=?,repair_end_time=?,updated_at=?
+       repair_date=?,repair_note=?,repair_start_time=?,repair_end_time=?,
+       final_payment_cents=?,final_payment_method=?,final_paid_at=?,final_paid_at_date=?,
+       updated_at=?
        WHERE id=?`
     ).bind(
       body.customer_name ?? cur.customer_name,
@@ -5602,6 +5615,10 @@ async function repairByIdHandler(req, url, env) {
       body.repair_note ?? cur.repair_note ?? '',
       body.repair_start_time ?? cur.repair_start_time ?? '07:00',
       body.repair_end_time ?? cur.repair_end_time ?? '18:00',
+      newFinalCents,
+      body.final_payment_method ?? cur.final_payment_method ?? null,
+      finalPaidAt,
+      finalPaidAtDate,
       Date.now(),
       id
     ).run();
