@@ -4460,10 +4460,17 @@ async function vehiclesApi(req, env) {
     const { results } = await env.DB.prepare('SELECT * FROM vehicles WHERE id = ?').bind(numId).all();
     if (!results.length) return jsonResponse({ error: 'not found' }, 404);
     const v = results[0];
-    const { results: related } = await env.DB.prepare(
-      'SELECT * FROM vehicles WHERE make = ? COLLATE NOCASE AND model = ? COLLATE NOCASE AND id != ? ORDER BY year_start'
-    ).bind(v.make, v.model, numId).all();
-    return jsonResponse({ vehicle: v, related });
+    // sameGroup: same spec (year range + refrigerant + charge) — these are true "variants"
+    // otherRows: same make+model but different spec
+    const [{ results: sameGroup }, { results: otherRows }] = await Promise.all([
+      env.DB.prepare(
+        'SELECT * FROM vehicles WHERE make = ? COLLATE NOCASE AND model = ? COLLATE NOCASE AND id != ? AND year_start = ? AND year_end = ? AND refrigerant = ? AND charge_g = ? ORDER BY variant'
+      ).bind(v.make, v.model, numId, v.year_start, v.year_end, v.refrigerant, v.charge_g).all(),
+      env.DB.prepare(
+        'SELECT * FROM vehicles WHERE make = ? COLLATE NOCASE AND model = ? COLLATE NOCASE AND id != ? AND NOT (year_start = ? AND year_end = ? AND refrigerant = ? AND charge_g = ?) ORDER BY year_start'
+      ).bind(v.make, v.model, numId, v.year_start, v.year_end, v.refrigerant, v.charge_g).all(),
+    ]);
+    return jsonResponse({ vehicle: v, sameGroup, otherRows });
   }
 
   if (req.method === 'GET') {
