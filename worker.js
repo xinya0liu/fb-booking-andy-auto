@@ -5363,6 +5363,102 @@ function hex(bytes) { return [...bytes].map(b => b.toString(16).padStart(2, '0')
 function naive(ms) { return new Date(ms).toISOString().slice(0, 19); } // 本地时间（没有时区）
 function pad(n) { return String(n).padStart(2, '0'); }
 
+// ================= Repair Calendar Sync =================
+
+function addHours(hhmm, h) {
+  const [hh, mm] = hhmm.split(':').map(Number);
+  return `${String((hh + h) % 24).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+async function syncPartCalEvent(env, part, repairJob) {
+  const cfg = config(env);
+  const cal = await calendarUrl(env);
+  const curUid = part.cal_uid || '';
+
+  // Delete if no action_date or status is received
+  if (!part.action_date || part.status === 'received') {
+    if (curUid) {
+      const file = curUid.split('@')[0] + '.ics';
+      await dav(env, 'DELETE', `${cal}${file}`).catch(() => {});
+      await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind('', part.id).run();
+    }
+    return;
+  }
+
+  let uid = curUid;
+  let rawId;
+  if (!uid) {
+    rawId = (await sha256hex(`repair-part-${part.id}-${Date.now()}`)).slice(0, 24);
+    uid = `${rawId}-part@fb-booking`;
+  } else {
+    rawId = uid.split('@')[0];
+  }
+
+  const summaryMap = {
+    need_to_order: `To order: ${part.description}${part.supplier ? ' · ' + part.supplier : ''}`,
+    ordered:       `Arriving: ${part.description}${part.supplier ? ' from ' + part.supplier : ''}`,
+    following_up:  `Follow up: ${part.description}${part.supplier ? ' · ' + part.supplier : ''}`,
+  };
+  const summary = summaryMap[part.status] || part.description;
+  const name = repairJob.customer_name || repairJob.customer_phone;
+  const desc = [
+    name, repairJob.vehicle, repairJob.rego ? `Rego: ${repairJob.rego}` : '',
+  ].filter(Boolean).join('\\n');
+
+  const startMs = zonedToUtc(`${part.action_date}T09:00`, cfg.tz);
+  const endMs   = startMs + 30 * 60 * 1000;
+  const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind(uid, part.id).run();
+}
+
+async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, endTime, curUid) {
+  if (!date) {
+    if (curUid) {
+      const file = curUid.split('@')[0] + '.ics';
+      await dav(env, 'DELETE', `${cal}${file}`).catch(() => {});
+    }
+    return '';
+  }
+  let uid = curUid;
+  let rawId;
+  if (!uid) {
+    rawId = (await sha256hex(`repair-${type}-${repairJob.id}-${Date.now()}`)).slice(0, 24);
+    uid = `${rawId}-repair-${type}@fb-booking`;
+  } else {
+    rawId = uid.split('@')[0];
+  }
+  const name = repairJob.customer_name || repairJob.customer_phone;
+  const label = type.charAt(0).toUpperCase() + type.slice(1);
+  const summary = `${label}: ${name}${repairJob.vehicle ? ' · ' + repairJob.vehicle : ''}`;
+  const desc = [
+    repairJob.description,
+    repairJob.rego ? `Rego: ${repairJob.rego}` : '',
+    repairJob.quote_cents ? `Quote: $${(repairJob.quote_cents / 100).toFixed(0)}` : '',
+  ].filter(Boolean).join('\\n');
+  const startMs = zonedToUtc(`${date}T${startTime}`, cfg.tz);
+  const endMs   = zonedToUtc(`${date}T${endTime}`,   cfg.tz);
+  const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  return uid;
+}
+
+async function syncRepairCalEvents(env, job) {
+  const cfg = config(env);
+  const cal = await calendarUrl(env);
+  const [dropUid, repUid, pickUid] = await Promise.all([
+    syncRepairAppt(env, cfg, cal, 'dropoff', job,
+      job.dropoff_date, job.dropoff_time || '09:00', addHours(job.dropoff_time || '09:00', 1), job.dropoff_cal_uid),
+    syncRepairAppt(env, cfg, cal, 'repair', job,
+      job.repair_date, job.repair_start_time || '07:00', job.repair_end_time || '18:00', job.repair_cal_uid),
+    syncRepairAppt(env, cfg, cal, 'pickup', job,
+      job.pickup_date, job.pickup_time || '18:00', addHours(job.pickup_time || '18:00', 1), job.pickup_cal_uid),
+  ]);
+  await env.DB.prepare(
+    'UPDATE repair_jobs SET dropoff_cal_uid=?,repair_cal_uid=?,pickup_cal_uid=? WHERE id=?'
+  ).bind(dropUid, repUid, pickUid, job.id).run();
+}
+
 // ================= Repair Jobs =================
 
 const VALID_STAGES = ['quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
@@ -5374,15 +5470,14 @@ async function repairsHandler(req, url, env) {
     const date = url.searchParams.get('date') || '';
     let rows;
     if (date) {
-      // For run page: return repairs with parts that have an action on this date,
-      // grouped with the matching action parts embedded.
+      // For run page: repairs with part actions today OR dropoff/pickup today.
       const { results: jobs } = await env.DB.prepare(
         `SELECT DISTINCT rj.*
          FROM repair_jobs rj
-         JOIN repair_parts rp ON rp.repair_job_id = rj.id
-         WHERE rp.action_date = ? AND rp.status != 'received'
+         LEFT JOIN repair_parts rp ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
+         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ?
          ORDER BY rj.updated_at DESC`
-      ).bind(date).all();
+      ).bind(date, date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
@@ -5412,22 +5507,35 @@ async function repairsHandler(req, url, env) {
       description = '', quote_cents = 0, stage = 'quoted',
       deposit_cents = 0, deposit_method = '', deposit_at = 0,
       origin_booking_uid = '', repair_booking_uid = '', notes = '',
+      dropoff_date = '', dropoff_time = '09:00', dropoff_note = '',
+      repair_date = '', repair_start_time = '07:00', repair_end_time = '18:00', repair_note = '',
+      pickup_date = '', pickup_time = '18:00', pickup_note = '',
     } = body;
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
     const now = Date.now();
     const { meta } = await env.DB.prepare(
       `INSERT INTO repair_jobs
        (customer_name,customer_phone,vehicle,rego,description,quote_cents,stage,
-        deposit_cents,deposit_method,deposit_at,origin_booking_uid,repair_booking_uid,notes,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        deposit_cents,deposit_method,deposit_at,origin_booking_uid,repair_booking_uid,notes,
+        dropoff_date,dropoff_time,dropoff_note,repair_date,repair_start_time,repair_end_time,repair_note,
+        pickup_date,pickup_time,pickup_note,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).bind(
       customer_name, customer_phone, vehicle, rego, description,
       quote_cents, stage, deposit_cents, deposit_method, deposit_at,
-      origin_booking_uid, repair_booking_uid, notes, now, now
+      origin_booking_uid, repair_booking_uid, notes,
+      dropoff_date, dropoff_time, dropoff_note,
+      repair_date, repair_start_time, repair_end_time, repair_note,
+      pickup_date, pickup_time, pickup_note,
+      now, now
     ).run();
     const id = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    return jsonResponse({ repair: results[0] }, 201);
+    const job = results[0];
+    if (dropoff_date || repair_date || pickup_date) {
+      await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
+    }
+    return jsonResponse({ repair: job }, 201);
   }
 
   return jsonResponse({ error: 'method not allowed' }, 405);
@@ -5457,7 +5565,10 @@ async function repairByIdHandler(req, url, env) {
     await env.DB.prepare(
       `UPDATE repair_jobs SET
        customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
-       deposit_cents=?,deposit_method=?,deposit_at=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,updated_at=?
+       deposit_cents=?,deposit_method=?,deposit_at=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,
+       dropoff_date=?,dropoff_note=?,dropoff_time=?,
+       pickup_date=?,pickup_note=?,pickup_time=?,
+       repair_date=?,repair_note=?,repair_start_time=?,repair_end_time=?,updated_at=?
        WHERE id=?`
     ).bind(
       body.customer_name ?? cur.customer_name,
@@ -5473,11 +5584,23 @@ async function repairByIdHandler(req, url, env) {
       body.origin_booking_uid ?? cur.origin_booking_uid,
       body.repair_booking_uid ?? cur.repair_booking_uid,
       body.notes ?? cur.notes,
+      body.dropoff_date ?? cur.dropoff_date ?? '',
+      body.dropoff_note ?? cur.dropoff_note ?? '',
+      body.dropoff_time ?? cur.dropoff_time ?? '09:00',
+      body.pickup_date ?? cur.pickup_date ?? '',
+      body.pickup_note ?? cur.pickup_note ?? '',
+      body.pickup_time ?? cur.pickup_time ?? '18:00',
+      body.repair_date ?? cur.repair_date ?? '',
+      body.repair_note ?? cur.repair_note ?? '',
+      body.repair_start_time ?? cur.repair_start_time ?? '07:00',
+      body.repair_end_time ?? cur.repair_end_time ?? '18:00',
       Date.now(),
       id
     ).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    return jsonResponse({ repair: results[0] });
+    const job = results[0];
+    await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
+    return jsonResponse({ repair: job });
   }
 
   if (req.method === 'DELETE') {
@@ -5526,8 +5649,9 @@ async function repairPartsHandler(req, url, env) {
     ).run();
     const partId = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
-    // bump repair updated_at
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
+    const { results: jobRows } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(repairId).all();
+    if (jobRows.length) await syncPartCalEvent(env, results[0], jobRows[0]).catch(e => console.error('part cal:', e));
     return jsonResponse({ part: results[0] }, 201);
   }
 
@@ -5576,14 +5700,21 @@ async function repairPartByIdHandler(req, url, env) {
     ).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
+    const { results: jobRows } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(repairId).all();
+    if (jobRows.length) await syncPartCalEvent(env, results[0], jobRows[0]).catch(e => console.error('part cal:', e));
     return jsonResponse({ part: results[0] });
   }
 
   if (req.method === 'DELETE') {
     const { results } = await env.DB.prepare(
-      'SELECT id FROM repair_parts WHERE id = ? AND repair_job_id = ?'
+      'SELECT * FROM repair_parts WHERE id = ? AND repair_job_id = ?'
     ).bind(partId, repairId).all();
     if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    const part = results[0];
+    if (part.cal_uid) {
+      const cfg = config(env); const cal = await calendarUrl(env);
+      await dav(env, 'DELETE', `${cal}${part.cal_uid.split('@')[0]}.ics`).catch(() => {});
+    }
     await env.DB.prepare('DELETE FROM repair_parts WHERE id = ?').bind(partId).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), repairId).run();
     return jsonResponse({ ok: true });

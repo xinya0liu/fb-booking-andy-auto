@@ -1,0 +1,1 @@
+ALTER TABLE repair_parts ADD COLUMN cal_uid TEXT NOT NULL DEFAULT '';
