@@ -3261,21 +3261,39 @@ function normalisePhone(raw) {
 async function revenueHandler(env, url) {
   if (!env.DB) return jsonResponse({ collected_cents: 0 });
   const cfg = config(env);
-  const dateParam = url.searchParams.get('date');
-  if (!dateParam || !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
-    return jsonResponse({ error: 'date required (YYYY-MM-DD)' }, 400);
+  const period = url.searchParams.get('period');
+  let startSec, endSec;
+  if (period === 'week' || period === 'month') {
+    const today = todayInTz(cfg.tz);
+    if (period === 'week') {
+      const dow = dowOf(today); // 0=Sun
+      const daysSinceMon = dow === 0 ? 6 : dow - 1;
+      const monMs = zonedToUtc(today.y + '-' + pad(today.m) + '-' + pad(today.d) + 'T00:00:00', cfg.tz) - daysSinceMon * 864e5;
+      startSec = Math.floor(monMs / 1000);
+      endSec = Math.floor((monMs + 7 * 864e5) / 1000) - 1;
+    } else {
+      const monStartMs = zonedToUtc(today.y + '-' + pad(today.m) + '-01T00:00:00', cfg.tz);
+      const nm = today.m === 12 ? { y: today.y + 1, m: 1 } : { y: today.y, m: today.m + 1 };
+      startSec = Math.floor(monStartMs / 1000);
+      endSec = Math.floor(zonedToUtc(nm.y + '-' + pad(nm.m) + '-01T00:00:00', cfg.tz) / 1000) - 1;
+    }
+  } else {
+    const dateParam = url.searchParams.get('date');
+    if (!dateParam || !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+      return jsonResponse({ error: 'date required (YYYY-MM-DD) or period=week|month' }, 400);
+    }
+    const [y, m, d] = dateParam.split('-').map(Number);
+    // paid_at and deposit_paid_at are stored in seconds; zonedToUtc returns ms.
+    startSec = Math.floor(zonedToUtc(y + '-' + pad(m) + '-' + pad(d) + 'T00:00:00', cfg.tz) / 1000);
+    endSec   = Math.floor(zonedToUtc(y + '-' + pad(m) + '-' + pad(d) + 'T23:59:59', cfg.tz) / 1000);
   }
-  const [y, m, d] = dateParam.split('-').map(Number);
-  // paid_at and deposit_paid_at are stored in seconds; zonedToUtc returns ms.
-  const dayStartSec = Math.floor(zonedToUtc(`${y}-${pad(m)}-${pad(d)}T00:00:00`, cfg.tz) / 1000);
-  const dayEndSec   = Math.floor(zonedToUtc(`${y}-${pad(m)}-${pad(d)}T23:59:59`, cfg.tz) / 1000);
   const { results } = await env.DB.prepare(
     `SELECT
        COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at <= ? AND status IN ('done','partial') AND payment_method != 'unpaid' THEN COALESCE(actual_amount,0) ELSE 0 END), 0) AS actual_cents,
        COALESCE(SUM(CASE WHEN deposit_amount IS NOT NULL AND deposit_paid_at >= ? AND deposit_paid_at <= ? THEN COALESCE(deposit_amount,0) ELSE 0 END), 0) AS deposit_cents
      FROM bookings_meta
      WHERE status != 'cancelled' OR status IS NULL`
-  ).bind(dayStartSec, dayEndSec, dayStartSec, dayEndSec).all();
+  ).bind(startSec, endSec, startSec, endSec).all();
   const row = results[0] || {};
   return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) });
 }
