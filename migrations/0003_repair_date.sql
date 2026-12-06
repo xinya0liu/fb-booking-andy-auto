@@ -1,0 +1,2 @@
+ALTER TABLE repair_jobs ADD COLUMN repair_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE repair_jobs ADD COLUMN repair_note TEXT NOT NULL DEFAULT '';

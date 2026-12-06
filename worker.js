@@ -5430,7 +5430,7 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
   }
   const name = repairJob.customer_name || repairJob.customer_phone;
   const label = type.charAt(0).toUpperCase() + type.slice(1);
-  const summary = `${label}: ${name}${repairJob.vehicle ? ' · ' + repairJob.vehicle : ''}`;
+  const summary = `${label}: ${repairJob.vehicle || name}${repairJob.rego ? ' · ' + repairJob.rego : ''}`;
   const desc = [
     repairJob.description,
     repairJob.rego ? `Rego: ${repairJob.rego}` : '',
@@ -5446,17 +5446,16 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
 async function syncRepairCalEvents(env, job) {
   const cfg = config(env);
   const cal = await calendarUrl(env);
-  const [dropUid, repUid, pickUid] = await Promise.all([
-    syncRepairAppt(env, cfg, cal, 'dropoff', job,
-      job.dropoff_date, job.dropoff_time || '09:00', addHours(job.dropoff_time || '09:00', 1), job.dropoff_cal_uid),
-    syncRepairAppt(env, cfg, cal, 'repair', job,
-      job.repair_date, job.repair_start_time || '07:00', job.repair_end_time || '18:00', job.repair_cal_uid),
-    syncRepairAppt(env, cfg, cal, 'pickup', job,
-      job.pickup_date, job.pickup_time || '18:00', addHours(job.pickup_time || '18:00', 1), job.pickup_cal_uid),
-  ]);
-  await env.DB.prepare(
-    'UPDATE repair_jobs SET dropoff_cal_uid=?,repair_cal_uid=?,pickup_cal_uid=? WHERE id=?'
-  ).bind(dropUid, repUid, pickUid, job.id).run();
+  // Run sequentially so each succeeds/fails independently and each uid is saved before the next starts.
+  const dropUid = await syncRepairAppt(env, cfg, cal, 'dropoff', job,
+    job.dropoff_date, job.dropoff_time || '09:00', addHours(job.dropoff_time || '09:00', 1), job.dropoff_cal_uid);
+  await env.DB.prepare('UPDATE repair_jobs SET dropoff_cal_uid=? WHERE id=?').bind(dropUid, job.id).run();
+  const repUid = await syncRepairAppt(env, cfg, cal, 'repair', job,
+    job.repair_date, job.repair_start_time || '07:00', job.repair_end_time || '18:00', job.repair_cal_uid);
+  await env.DB.prepare('UPDATE repair_jobs SET repair_cal_uid=? WHERE id=?').bind(repUid, job.id).run();
+  const pickUid = await syncRepairAppt(env, cfg, cal, 'pickup', job,
+    job.pickup_date, job.pickup_time || '18:00', addHours(job.pickup_time || '18:00', 1), job.pickup_cal_uid);
+  await env.DB.prepare('UPDATE repair_jobs SET pickup_cal_uid=? WHERE id=?').bind(pickUid, job.id).run();
 }
 
 // ================= Repair Jobs =================
