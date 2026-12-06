@@ -5446,7 +5446,7 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
     repairJob.customer_phone ? `sms:${repairJob.customer_phone}` : (repairJob.customer_name || ''),
   ].filter(Boolean).join('\n');
   const startMs = zonedToUtc(`${date}T${startTime}`, cfg.tz);
-  const endMs   = zonedToUtc(`${date}T${endTime}`,   cfg.tz);
+  const endMs   = zonedToUtc(endTime.includes('T') ? endTime : `${date}T${endTime}`, cfg.tz);
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
   await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
   return uid;
