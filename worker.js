@@ -146,6 +146,23 @@ export default {
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return refrigerantPricesHandler(req, env);
     }
+    // Repair jobs
+    if (url.pathname === '/api/repairs' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairsHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairByIdHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/parts$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairPartsHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/parts\/\d+$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairPartByIdHandler(req, url, env);
+    }
     // CRM：每单工单标记（状态/支付/实收）+ Calendar 事件字段编辑
     if (url.pathname === '/bookings/meta' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
@@ -5345,3 +5362,232 @@ async function sha256hex(s) {
 function hex(bytes) { return [...bytes].map(b => b.toString(16).padStart(2, '0')).join(''); }
 function naive(ms) { return new Date(ms).toISOString().slice(0, 19); } // 本地时间（没有时区）
 function pad(n) { return String(n).padStart(2, '0'); }
+
+// ================= Repair Jobs =================
+
+const VALID_STAGES = ['quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
+const VALID_PART_STATUSES = ['need_to_order','ordered','following_up','received'];
+const VALID_DELIVERY = ['delivery','pickup'];
+
+async function repairsHandler(req, url, env) {
+  if (req.method === 'GET') {
+    const date = url.searchParams.get('date') || '';
+    let rows;
+    if (date) {
+      // For run page: return repairs with parts that have an action on this date,
+      // grouped with the matching action parts embedded.
+      const { results: jobs } = await env.DB.prepare(
+        `SELECT DISTINCT rj.*
+         FROM repair_jobs rj
+         JOIN repair_parts rp ON rp.repair_job_id = rj.id
+         WHERE rp.action_date = ? AND rp.status != 'received'
+         ORDER BY rj.updated_at DESC`
+      ).bind(date).all();
+      if (!jobs.length) return jsonResponse({ repairs: [] });
+      const jobIds = jobs.map(j => j.id);
+      const placeholders = jobIds.map(() => '?').join(',');
+      const { results: parts } = await env.DB.prepare(
+        `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
+      ).bind(...jobIds, date).all();
+      const partsMap = new Map();
+      for (const p of parts) {
+        if (!partsMap.has(p.repair_job_id)) partsMap.set(p.repair_job_id, []);
+        partsMap.get(p.repair_job_id).push(p);
+      }
+      return jsonResponse({ repairs: jobs.map(j => ({ ...j, action_parts: partsMap.get(j.id) || [] })) });
+    } else {
+      const { results } = await env.DB.prepare(
+        'SELECT * FROM repair_jobs ORDER BY updated_at DESC'
+      ).all();
+      rows = results;
+    }
+    return jsonResponse({ repairs: rows });
+  }
+
+  if (req.method === 'POST') {
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const {
+      customer_name = '', customer_phone = '', vehicle = '', rego = '',
+      description = '', quote_cents = 0, stage = 'quoted',
+      deposit_cents = 0, deposit_method = '', deposit_at = 0,
+      origin_booking_uid = '', repair_booking_uid = '', notes = '',
+    } = body;
+    if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
+    const now = Date.now();
+    const { meta } = await env.DB.prepare(
+      `INSERT INTO repair_jobs
+       (customer_name,customer_phone,vehicle,rego,description,quote_cents,stage,
+        deposit_cents,deposit_method,deposit_at,origin_booking_uid,repair_booking_uid,notes,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(
+      customer_name, customer_phone, vehicle, rego, description,
+      quote_cents, stage, deposit_cents, deposit_method, deposit_at,
+      origin_booking_uid, repair_booking_uid, notes, now, now
+    ).run();
+    const id = meta.last_row_id;
+    const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
+    return jsonResponse({ repair: results[0] }, 201);
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairByIdHandler(req, url, env) {
+  const id = Number(url.pathname.split('/').pop());
+  if (!Number.isInteger(id)) return jsonResponse({ error: 'invalid id' }, 400);
+
+  if (req.method === 'GET') {
+    const [{ results: jobs }, { results: parts }] = await Promise.all([
+      env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all(),
+      env.DB.prepare('SELECT * FROM repair_parts WHERE repair_job_id = ? ORDER BY created_at').bind(id).all(),
+    ]);
+    if (!jobs.length) return jsonResponse({ error: 'not found' }, 404);
+    return jsonResponse({ repair: jobs[0], parts });
+  }
+
+  if (req.method === 'PUT') {
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const { results: existing } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
+    if (!existing.length) return jsonResponse({ error: 'not found' }, 404);
+    const cur = existing[0];
+    const stage = body.stage ?? cur.stage;
+    if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
+    await env.DB.prepare(
+      `UPDATE repair_jobs SET
+       customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
+       deposit_cents=?,deposit_method=?,deposit_at=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,updated_at=?
+       WHERE id=?`
+    ).bind(
+      body.customer_name ?? cur.customer_name,
+      body.customer_phone ?? cur.customer_phone,
+      body.vehicle ?? cur.vehicle,
+      body.rego ?? cur.rego,
+      body.description ?? cur.description,
+      body.quote_cents ?? cur.quote_cents,
+      stage,
+      body.deposit_cents ?? cur.deposit_cents,
+      body.deposit_method ?? cur.deposit_method,
+      body.deposit_at ?? cur.deposit_at,
+      body.origin_booking_uid ?? cur.origin_booking_uid,
+      body.repair_booking_uid ?? cur.repair_booking_uid,
+      body.notes ?? cur.notes,
+      Date.now(),
+      id
+    ).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
+    return jsonResponse({ repair: results[0] });
+  }
+
+  if (req.method === 'DELETE') {
+    const { results } = await env.DB.prepare('SELECT id FROM repair_jobs WHERE id = ?').bind(id).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    await env.DB.prepare('DELETE FROM repair_jobs WHERE id = ?').bind(id).run();
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairPartsHandler(req, url, env) {
+  const repairId = Number(url.pathname.split('/')[3]);
+  if (!Number.isInteger(repairId)) return jsonResponse({ error: 'invalid repair id' }, 400);
+
+  if (req.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_parts WHERE repair_job_id = ? ORDER BY created_at'
+    ).bind(repairId).all();
+    return jsonResponse({ parts: results });
+  }
+
+  if (req.method === 'POST') {
+    const { results: job } = await env.DB.prepare('SELECT id FROM repair_jobs WHERE id = ?').bind(repairId).all();
+    if (!job.length) return jsonResponse({ error: 'repair job not found' }, 404);
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const {
+      description = '', part_number = '', supplier = '',
+      delivery_method = 'delivery', eta = '', status = 'need_to_order',
+      action_type = '', action_date = '', action_note = '',
+      ordered_at = 0, received_at = 0, notes = '',
+    } = body;
+    if (!VALID_PART_STATUSES.includes(status)) return jsonResponse({ error: 'invalid status' }, 400);
+    if (!VALID_DELIVERY.includes(delivery_method)) return jsonResponse({ error: 'invalid delivery_method' }, 400);
+    const now = Date.now();
+    const { meta } = await env.DB.prepare(
+      `INSERT INTO repair_parts
+       (repair_job_id,description,part_number,supplier,delivery_method,eta,status,
+        action_type,action_date,action_note,ordered_at,received_at,notes,created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(
+      repairId, description, part_number, supplier, delivery_method, eta, status,
+      action_type, action_date, action_note, ordered_at, received_at, notes, now
+    ).run();
+    const partId = meta.last_row_id;
+    const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
+    // bump repair updated_at
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
+    return jsonResponse({ part: results[0] }, 201);
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairPartByIdHandler(req, url, env) {
+  const parts = url.pathname.split('/');
+  // /api/repairs/:repairId/parts/:partId
+  const repairId = Number(parts[3]);
+  const partId = Number(parts[5]);
+  if (!Number.isInteger(repairId) || !Number.isInteger(partId)) return jsonResponse({ error: 'invalid id' }, 400);
+
+  if (req.method === 'PUT') {
+    const { results: existing } = await env.DB.prepare(
+      'SELECT * FROM repair_parts WHERE id = ? AND repair_job_id = ?'
+    ).bind(partId, repairId).all();
+    if (!existing.length) return jsonResponse({ error: 'not found' }, 404);
+    const cur = existing[0];
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const status = body.status ?? cur.status;
+    const delivery_method = body.delivery_method ?? cur.delivery_method;
+    if (!VALID_PART_STATUSES.includes(status)) return jsonResponse({ error: 'invalid status' }, 400);
+    if (!VALID_DELIVERY.includes(delivery_method)) return jsonResponse({ error: 'invalid delivery_method' }, 400);
+    const now = Date.now();
+    await env.DB.prepare(
+      `UPDATE repair_parts SET
+       description=?,part_number=?,supplier=?,delivery_method=?,eta=?,status=?,
+       action_type=?,action_date=?,action_note=?,ordered_at=?,received_at=?,notes=?
+       WHERE id=? AND repair_job_id=?`
+    ).bind(
+      body.description ?? cur.description,
+      body.part_number ?? cur.part_number,
+      body.supplier ?? cur.supplier,
+      delivery_method,
+      body.eta ?? cur.eta,
+      status,
+      body.action_type ?? cur.action_type,
+      body.action_date ?? cur.action_date,
+      body.action_note ?? cur.action_note,
+      body.ordered_at ?? cur.ordered_at,
+      body.received_at ?? cur.received_at,
+      body.notes ?? cur.notes,
+      partId, repairId
+    ).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
+    return jsonResponse({ part: results[0] });
+  }
+
+  if (req.method === 'DELETE') {
+    const { results } = await env.DB.prepare(
+      'SELECT id FROM repair_parts WHERE id = ? AND repair_job_id = ?'
+    ).bind(partId, repairId).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    await env.DB.prepare('DELETE FROM repair_parts WHERE id = ?').bind(partId).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), repairId).run();
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
