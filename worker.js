@@ -5578,9 +5578,10 @@ async function repairByIdHandler(req, url, env) {
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
     const newFinalCents = body.final_payment_cents ?? cur.final_payment_cents ?? 0;
     const isFirstPayment = newFinalCents > 0 && !cur.final_paid_at;
+    const isClearing = newFinalCents === 0 && cur.final_paid_at;
     const { y: fy, m: fm, d: fd } = todayInTz(env.TIMEZONE || 'Australia/Brisbane');
-    const finalPaidAt = isFirstPayment ? Math.floor(Date.now() / 1000) : (cur.final_paid_at ?? null);
-    const finalPaidAtDate = isFirstPayment ? (fy + '-' + pad(fm) + '-' + pad(fd)) : (cur.final_paid_at_date ?? null);
+    const finalPaidAt = isClearing ? null : (isFirstPayment ? Math.floor(Date.now() / 1000) : (cur.final_paid_at ?? null));
+    const finalPaidAtDate = isClearing ? null : (isFirstPayment ? (fy + '-' + pad(fm) + '-' + pad(fd)) : (cur.final_paid_at_date ?? null));
     await env.DB.prepare(
       `UPDATE repair_jobs SET
        customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
