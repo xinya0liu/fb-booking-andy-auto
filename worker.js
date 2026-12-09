@@ -1777,7 +1777,7 @@ async function printPage(env, origin, dateParam = '') {
     // Strip the "AI notes:" line before matching the user's Notes line so
     // the loose "Notes:" regex doesn't accidentally grab the AI line.
     const descNoUniAi = desc.replace(/^AI notes:.*$/gim, '');
-    const userNotes = descNoUniAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const userNotes = descNoUniAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
     const srcClass = isSms ? 'badge-sms' : 'badge-fb';
     const srcLabel = isSms ? 'SMS' : 'FB';
     const addr = splitAddress(e.location || '');
@@ -2994,7 +2994,7 @@ async function bookingsJsonHandler(env, url) {
     const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
     const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
     const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
-    const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const userNotes = descNoAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
     const parentUid = desc.match(/^Follow-up of:\s*(.+)$/im)?.[1]?.trim() || '';
     const p = localParts(e.startMs, cfg.tz);
     const clock = `${p.h % 12 || 12}:${pad(p.min)}${p.h < 12 ? 'am' : 'pm'}`;
@@ -3088,7 +3088,7 @@ async function bookingsWeekHandler(env, url) {
     const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
     const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
     const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
-    const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const userNotes = descNoAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
     const p = localParts(e.startMs, cfg.tz);
     const clock = (p.h % 12 || 12) + ':' + pad(p.min) + (p.h < 12 ? 'am' : 'pm');
     const priceNum = parseInt(String(price).replace(/[^\d]/g, ''), 10);
@@ -3254,7 +3254,7 @@ async function bookingsUnpaidHandler(env, url) {
       const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
       const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
       const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
-      const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+      const userNotes = descNoAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
       const parentUid = desc.match(/^Follow-up of:\s*(.+)$/im)?.[1]?.trim() || '';
       const lp = localParts(e.startMs, cfg.tz);
       const clock = `${lp.h % 12 || 12}:${pad(lp.min)}${lp.h < 12 ? 'am' : 'pm'}`;
@@ -3394,7 +3394,7 @@ async function fetchBookingsInWindow(env, cfg, daysBack = 365, daysForward = 400
     const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
     const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
     const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
-    const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+    const userNotes = descNoAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
     const p = localParts(e.startMs, cfg.tz);
     const clock = `${p.h % 12 || 12}:${pad(p.min)}${p.h < 12 ? 'am' : 'pm'}`;
     const priceNum = parseInt(String(price).replace(/[^\d]/g, ''), 10);
@@ -3759,7 +3759,7 @@ async function bookingByUidHandler(env, url) {
   const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
   const aiNotes = desc.match(/^AI notes:\s*(.+)$/im)?.[1]?.trim() || '';
   const descNoAi = desc.replace(/^AI notes:.*$/gim, '');
-  const userNotes = descNoAi.match(/^Notes:\s*(.+)$/im)?.[1]?.trim() || '';
+  const userNotes = descNoAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
   const parentUid = desc.match(/^Follow-up of:\s*(.+)$/im)?.[1]?.trim() || '';
   const p = localParts(e.startMs, cfg.tz);
   const clock = `${p.h % 12 || 12}:${pad(p.min)}${p.h < 12 ? 'am' : 'pm'}`;
