@@ -5513,9 +5513,9 @@ async function repairsHandler(req, url, env) {
         `SELECT DISTINCT rj.*
          FROM repair_jobs rj
          LEFT JOIN repair_parts rp ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
-         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ? OR rj.final_paid_at_date = ?
+         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ? OR rj.final_paid_at_date = ? OR rj.deposit_at_date = ?
          ORDER BY rj.updated_at DESC`
-      ).bind(date, date, date, date, date).all();
+      ).bind(date, date, date, date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
@@ -5603,13 +5603,18 @@ async function repairByIdHandler(req, url, env) {
     const newFinalCents = body.final_payment_cents ?? cur.final_payment_cents ?? 0;
     const isFirstPayment = newFinalCents > 0 && !cur.final_paid_at;
     const isClearing = newFinalCents === 0 && cur.final_paid_at;
+    const newDepositCents = body.deposit_cents ?? cur.deposit_cents ?? 0;
+    const isFirstDeposit = newDepositCents > 0 && !cur.deposit_at;
     const { y: fy, m: fm, d: fd } = todayInTz(env.TIMEZONE || 'Australia/Brisbane');
+    const todayStr = fy + '-' + pad(fm) + '-' + pad(fd);
     const finalPaidAt = isClearing ? null : (isFirstPayment ? Math.floor(Date.now() / 1000) : (cur.final_paid_at ?? null));
-    const finalPaidAtDate = isClearing ? null : (isFirstPayment ? (fy + '-' + pad(fm) + '-' + pad(fd)) : (cur.final_paid_at_date ?? null));
+    const finalPaidAtDate = isClearing ? null : (isFirstPayment ? todayStr : (cur.final_paid_at_date ?? null));
+    const depositAt = isFirstDeposit ? Math.floor(Date.now() / 1000) : (body.deposit_at ?? cur.deposit_at ?? null);
+    const depositAtDate = isFirstDeposit ? todayStr : (cur.deposit_at_date ?? null);
     await env.DB.prepare(
       `UPDATE repair_jobs SET
        customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
-       deposit_cents=?,deposit_method=?,deposit_at=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,
+       deposit_cents=?,deposit_method=?,deposit_at=?,deposit_at_date=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,
        dropoff_date=?,dropoff_note=?,dropoff_time=?,
        pickup_date=?,pickup_note=?,pickup_time=?,
        repair_date=?,repair_note=?,repair_start_time=?,repair_end_time=?,
@@ -5624,9 +5629,10 @@ async function repairByIdHandler(req, url, env) {
       body.description ?? cur.description,
       body.quote_cents ?? cur.quote_cents,
       stage,
-      body.deposit_cents ?? cur.deposit_cents,
+      newDepositCents,
       body.deposit_method ?? cur.deposit_method,
-      body.deposit_at ?? cur.deposit_at,
+      depositAt,
+      depositAtDate,
       body.origin_booking_uid ?? cur.origin_booking_uid,
       body.repair_booking_uid ?? cur.repair_booking_uid,
       body.notes ?? cur.notes,
