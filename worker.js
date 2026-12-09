@@ -5509,8 +5509,8 @@ async function syncPartCalEvent(env, part, repairJob) {
 
   const summaryMap = {
     need_to_order: `To order: ${part.description}${part.supplier ? ' · ' + part.supplier : ''}${repairJob.rego ? ' · ' + repairJob.rego : ''}`,
-    ordered:       `Arriving: ${part.description}${part.supplier ? ' from ' + part.supplier : ''}`,
-    following_up:  `Follow up: ${part.description}${part.supplier ? ' · ' + part.supplier : ''}`,
+    ordered:       `Arriving: ${part.description}${part.supplier ? ' from ' + part.supplier : ''}${repairJob.rego ? ' · ' + repairJob.rego : ''}`,
+    following_up:  `Follow up: ${part.description}${part.supplier ? ' · ' + part.supplier : ''}${repairJob.rego ? ' · ' + repairJob.rego : ''}`,
   };
   const summary = summaryMap[part.status] || part.description;
   const name = repairJob.customer_name || repairJob.customer_phone;
