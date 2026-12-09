@@ -5521,7 +5521,10 @@ async function syncPartCalEvent(env, part, repairJob) {
   const startMs = zonedToUtc(`${part.action_date}T09:00`, cfg.tz);
   const endMs   = startMs + 30 * 60 * 1000;
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
-  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  // If-Match: * allows overwriting an existing CalDAV resource without knowing its ETag.
+  // Without it, iCloud returns 412 when updating an already-existing event.
+  const putHeaders = curUid ? { 'if-match': '*' } : {};
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
   await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind(uid, part.id).run();
 }
 
@@ -5561,7 +5564,8 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
   const startMs = zonedToUtc(`${date}T${startTime}`, cfg.tz);
   const endMs   = zonedToUtc(endTime.includes('T') ? endTime : `${date}T${endTime}`, cfg.tz);
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
-  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  const putHeaders = curUid ? { 'if-match': '*' } : {};
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
   return uid;
 }
 
