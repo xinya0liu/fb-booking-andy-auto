@@ -2761,19 +2761,43 @@ async function reportPage(req, url, env) {
   // on the same ms scale.
   const startMs = startSec * 1000;
   const endMs = endSec * 1000;
-  const { results: metas } = await env.DB.prepare(
-    `SELECT * FROM bookings_meta
-       WHERE paid_at IS NOT NULL
-         AND COALESCE(service_date_ms, paid_at * 1000) >= ?
-         AND COALESCE(service_date_ms, paid_at * 1000) <  ?
-       ORDER BY COALESCE(service_date_ms, paid_at * 1000) ASC`
-  ).bind(startMs, endMs).all();
+  const [{ results: metas }, { results: repairPayments }] = await Promise.all([
+    env.DB.prepare(
+      `SELECT * FROM bookings_meta
+         WHERE paid_at IS NOT NULL
+           AND COALESCE(service_date_ms, paid_at * 1000) >= ?
+           AND COALESCE(service_date_ms, paid_at * 1000) <  ?
+         ORDER BY COALESCE(service_date_ms, paid_at * 1000) ASC`
+    ).bind(startMs, endMs).all(),
+    env.DB.prepare(
+      `SELECT final_payment_cents, final_payment_method, final_paid_at_date
+         FROM repair_jobs
+         WHERE final_payment_cents > 0
+           AND final_paid_at >= ? AND final_paid_at < ?`
+    ).bind(startSec, endSec).all(),
+  ]);
 
   // Aggregations
   let collected = 0, quoted = 0, cash = 0, payid = 0, mixed = 0, unpaidAmt = 0;
   let countDone = 0, countPartial = 0, countNoShow = 0, countCancel = 0, countUnpaid = 0;
   const byDay = new Map();    // 'YYYY-MM-DD' → {count, collected}
   const byMethod = { cash: 0, payid: 0, mixed: 0, unpaid: 0 };
+
+  // Merge repair final payments into aggregations
+  for (const rp of repairPayments) {
+    const amt = rp.final_payment_cents || 0;
+    collected += amt;
+    if (rp.final_payment_method === 'cash') { cash += amt; byMethod.cash++; }
+    else if (rp.final_payment_method === 'payid') { payid += amt; byMethod.payid++; }
+    const dayKey = rp.final_paid_at_date || '';
+    if (dayKey) {
+      const bucket = byDay.get(dayKey) || { count: 0, collected: 0, cash: 0, payid: 0, unpaid: 0 };
+      bucket.collected += amt;
+      if (rp.final_payment_method === 'cash') bucket.cash += amt;
+      else if (rp.final_payment_method === 'payid') bucket.payid += amt;
+      byDay.set(dayKey, bucket);
+    }
+  }
 
   for (const r of metas) {
     const amt = r.actual_amount || 0;
