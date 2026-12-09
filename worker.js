@@ -2797,6 +2797,24 @@ async function reportPage(req, url, env) {
     label = `${today.y}-${pad(today.m)}`;
   }
 
+  // Date string bounds for filtering the by_day display (YYYY-MM-DD, inclusive).
+  // Needed because the UTC-based DB filter and Brisbane-tz day-grouping can
+  // disagree for early-morning bookings near a period boundary.
+  let minDateStr = '', maxDateStr = '';
+  if (period === 'week' && weekMonday) {
+    minDateStr = weekMonday;
+    maxDateStr = new Date(Date.UTC(...weekMonday.split('-').map(Number).map((v,i)=>i===1?v-1:v)) + 6*86400*1000).toISOString().slice(0,10);
+  } else if (startParam && endParam) {
+    minDateStr = startParam; maxDateStr = endParam;
+  } else if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+    const [y, m] = monthParam.split('-').map(Number);
+    minDateStr = `${y}-${pad(m)}-01`;
+    maxDateStr = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+  } else if (period === 'month') {
+    minDateStr = `${today.y}-${pad(today.m)}-01`;
+    maxDateStr = new Date(Date.UTC(today.y, today.m, 0)).toISOString().slice(0, 10);
+  }
+
   // Pull all bookings_meta rows whose SERVICE DATE falls in the window.
   // Older rows (pre service_date_ms column) fall back to paid_at. The column
   // holds milliseconds; the window boundaries are in seconds, so compare both
@@ -2890,9 +2908,12 @@ async function reportPage(req, url, env) {
       booking_count: metas.length,
       repair_collected: repairCollected, repair_cash: repairCash,
       repair_payid: repairPayid, repair_count: repairCount,
-      by_day: Array.from(byDay.entries()).sort().reverse().map(([date, b]) => ({
-        date, count: b.count, collected: b.collected, cash: b.cash, payid: b.payid, unpaid: b.unpaid,
-      })),
+      by_day: Array.from(byDay.entries())
+        .filter(([date]) => (!minDateStr || date >= minDateStr) && (!maxDateStr || date <= maxDateStr))
+        .sort().reverse()
+        .map(([date, b]) => ({
+          date, count: b.count, collected: b.collected, cash: b.cash, payid: b.payid, unpaid: b.unpaid,
+        })),
     });
   }
 
