@@ -5840,8 +5840,12 @@ async function repairPartByIdHandler(req, url, env) {
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
     const { results: jobRows } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(repairId).all();
-    if (jobRows.length) await syncPartCalEvent(env, results[0], jobRows[0]).catch(e => console.error('syncPartCalEvent', e));
-    return jsonResponse({ part: results[0] });
+    let calSyncError = null;
+    if (jobRows.length) {
+      try { await syncPartCalEvent(env, results[0], jobRows[0]); }
+      catch (e) { calSyncError = String(e); }
+    }
+    return jsonResponse({ part: results[0], cal_sync_error: calSyncError });
   }
 
   if (req.method === 'DELETE') {
