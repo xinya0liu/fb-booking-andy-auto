@@ -2659,6 +2659,20 @@ async function bookingsMetaHandlerInner(req, url, env) {
   if (req.method === 'POST') {
     if (!uid) return jsonResponse({ error: 'uid required' }, 400);
     const body = await req.json();
+
+    // notes_only=1: only update our_notes, leave all other meta fields untouched
+    if (url.searchParams.get('notes_only') === '1') {
+      const notes = String(body.our_notes ?? '').trim();
+      await env.DB.prepare(
+        `INSERT INTO bookings_meta (calendar_uid, our_notes, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(calendar_uid) DO UPDATE SET
+           our_notes = excluded.our_notes,
+           updated_at = excluded.updated_at`
+      ).bind(uid, notes, Math.floor(Date.now() / 1000)).run();
+      return jsonResponse({ ok: true });
+    }
+
     const status = body.status && BOOKING_STATUSES.has(body.status) ? body.status : null;
     const method = body.payment_method && PAYMENT_METHODS.has(body.payment_method) ? body.payment_method : null;
     // Negative amounts are legitimate: e.g. customer paid \$150 cash and
