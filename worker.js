@@ -2743,13 +2743,32 @@ async function reportPage(req, url, env) {
   if (!env.DB) return new Response('D1 binding missing', { status: 500 });
   const cfg = config(env);
   const today = todayInTz(cfg.tz);
-  const period = url.searchParams.get('period') || 'month';   // month / ytd / 30d
+  const period = url.searchParams.get('period') || 'month';   // month / ytd / 30d / week
   const monthParam = url.searchParams.get('month');           // YYYY-MM
-  const wantsCsv = url.searchParams.get('format') === 'csv';
+  const startParam = url.searchParams.get('start');           // YYYY-MM-DD custom range
+  const endParam   = url.searchParams.get('end');             // YYYY-MM-DD custom range
+  const wantsCsv  = url.searchParams.get('format') === 'csv';
+  const wantsJson = url.searchParams.get('format') === 'json';
 
   // Resolve [startTs, endTs) in unix seconds for the chosen period.
   let startSec, endSec, label;
-  if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+  if (startParam && endParam && /^\d{4}-\d{2}-\d{2}$/.test(startParam) && /^\d{4}-\d{2}-\d{2}$/.test(endParam)) {
+    const [sy, sm, sd] = startParam.split('-').map(Number);
+    const [ey, em, ed] = endParam.split('-').map(Number);
+    startSec = Math.floor(Date.UTC(sy, sm - 1, sd) / 1000);
+    endSec   = Math.floor(Date.UTC(ey, em - 1, ed + 1) / 1000);
+    label = `${startParam} – ${endParam}`;
+  } else if (period === 'week') {
+    const dow = new Date(Date.UTC(today.y, today.m - 1, today.d)).getUTCDay(); // 0=Sun
+    const daysFromMon = dow === 0 ? 6 : dow - 1;
+    const monMs = Date.UTC(today.y, today.m - 1, today.d - daysFromMon);
+    startSec = Math.floor(monMs / 1000);
+    endSec   = startSec + 7 * 86400;
+    const monDate = new Date(monMs);
+    const sunDate = new Date(monMs + 6 * 86400 * 1000);
+    const mo = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    label = `${monDate.getUTCDate()} ${mo[monDate.getUTCMonth()]} – ${sunDate.getUTCDate()} ${mo[sunDate.getUTCMonth()]}`;
+  } else if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
     const [y, m] = monthParam.split('-').map(Number);
     startSec = Math.floor(new Date(Date.UTC(y, m - 1, 1)).getTime() / 1000);
     endSec = Math.floor(new Date(Date.UTC(y, m, 1)).getTime() / 1000);
@@ -2846,6 +2865,20 @@ async function reportPage(req, url, env) {
     }
     else if (r.payment_method === 'unpaid') bucket.unpaid += amt;
     byDay.set(dayKey, bucket);
+  }
+
+  if (wantsJson) {
+    return jsonResponse({
+      label,
+      period: startParam ? 'custom' : period,
+      collected, cash, payid, mixed, unpaid_amount: unpaidAmt,
+      count_done: countDone, count_partial: countPartial,
+      count_no_show: countNoShow, count_cancel: countCancel, count_unpaid: countUnpaid,
+      booking_count: metas.length,
+      by_day: Array.from(byDay.entries()).sort().reverse().map(([date, b]) => ({
+        date, count: b.count, collected: b.collected, cash: b.cash, payid: b.payid, unpaid: b.unpaid,
+      })),
+    });
   }
 
   if (wantsCsv) {
