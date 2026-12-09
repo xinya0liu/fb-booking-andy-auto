@@ -2822,6 +2822,7 @@ async function reportPage(req, url, env) {
   // Aggregations
   let collected = 0, quoted = 0, cash = 0, payid = 0, mixed = 0, unpaidAmt = 0;
   let countDone = 0, countPartial = 0, countNoShow = 0, countCancel = 0, countUnpaid = 0;
+  let repairCollected = 0, repairCash = 0, repairPayid = 0, repairCount = 0;
   const byDay = new Map();    // 'YYYY-MM-DD' → {count, collected}
   const byMethod = { cash: 0, payid: 0, mixed: 0, unpaid: 0 };
 
@@ -2829,8 +2830,10 @@ async function reportPage(req, url, env) {
   for (const rp of repairPayments) {
     const amt = rp.final_payment_cents || 0;
     collected += amt;
-    if (rp.final_payment_method === 'cash') { cash += amt; byMethod.cash++; }
-    else if (rp.final_payment_method === 'payid') { payid += amt; byMethod.payid++; }
+    repairCollected += amt;
+    repairCount++;
+    if (rp.final_payment_method === 'cash') { cash += amt; byMethod.cash++; repairCash += amt; }
+    else if (rp.final_payment_method === 'payid') { payid += amt; byMethod.payid++; repairPayid += amt; }
     const dayKey = rp.final_paid_at_date || '';
     if (dayKey) {
       const bucket = byDay.get(dayKey) || { count: 0, collected: 0, cash: 0, payid: 0, unpaid: 0 };
@@ -2885,6 +2888,8 @@ async function reportPage(req, url, env) {
       count_done: countDone, count_partial: countPartial,
       count_no_show: countNoShow, count_cancel: countCancel, count_unpaid: countUnpaid,
       booking_count: metas.length,
+      repair_collected: repairCollected, repair_cash: repairCash,
+      repair_payid: repairPayid, repair_count: repairCount,
       by_day: Array.from(byDay.entries()).sort().reverse().map(([date, b]) => ({
         date, count: b.count, collected: b.collected, cash: b.cash, payid: b.payid, unpaid: b.unpaid,
       })),
