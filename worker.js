@@ -147,6 +147,10 @@ export default {
       return refrigerantPricesHandler(req, env);
     }
     // Repair jobs
+    if (url.pathname === '/api/repairs/stuck' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairStuckHandler(req, env);
+    }
     if (url.pathname === '/api/repairs' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return repairsHandler(req, url, env);
@@ -162,6 +166,30 @@ export default {
     if (/^\/api\/repairs\/\d+\/parts\/\d+$/.test(url.pathname) &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return repairPartByIdHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/payments$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairPaymentsHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/payments\/\d+$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairPaymentByIdHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/events$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairEventsHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/events\/\d+$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairEventByIdHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/quote-adjustments$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairQuoteAdjustmentsHandler(req, url, env);
+    }
+    if (/^\/api\/repairs\/\d+\/quote-adjustments\/\d+$/.test(url.pathname) &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairQuoteAdjustmentByIdHandler(req, url, env);
     }
     // CRM：每单工单标记（状态/支付/实收）+ Calendar 事件字段编辑
     if (url.pathname === '/bookings/meta' &&
@@ -5491,20 +5519,34 @@ async function syncPartCalEvent(env, part, repairJob) {
   // Delete if no action_date or status is received
   if (!part.action_date || part.status === 'received') {
     if (curUid) {
-      const file = curUid.split('@')[0] + '.ics';
+      const file = curUid.split('-part@')[0] + '.ics';
       await dav(env, 'DELETE', `${cal}${file}`).catch(() => {});
       await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind('', part.id).run();
     }
     return;
   }
 
-  let uid = curUid;
-  let rawId;
-  if (!uid) {
-    rawId = (await sha256hex(`repair-part-${part.id}-${Date.now()}`)).slice(0, 24);
-    uid = `${rawId}-part@fb-booking`;
+  let rawId, uid, putHeaders;
+  if (curUid) {
+    rawId = curUid.split('-part@')[0];
+    uid   = curUid;
+    const pf = await dav(env, 'PROPFIND', `${cal}${rawId}.ics`, {
+      depth: 0,
+      body: `${XML_HEAD}<d:propfind ${NS}><d:prop><d:getetag/></d:prop></d:propfind>`,
+      ok: [404],
+    });
+    if (pf.status === 404) {
+      rawId = (await sha256hex(`repair-part-${part.id}-${Date.now()}`)).slice(0, 24);
+      uid   = `${rawId}-part@fb-booking`;
+      putHeaders = { 'if-none-match': '*' };
+    } else {
+      const etag = xmlText(xmlOne(pf.text, 'getetag')) || null;
+      putHeaders = etag ? { 'if-match': etag } : {};
+    }
   } else {
-    rawId = uid.split('@')[0];
+    rawId = (await sha256hex(`repair-part-${part.id}-${Date.now()}`)).slice(0, 24);
+    uid   = `${rawId}-part@fb-booking`;
+    putHeaders = { 'if-none-match': '*' };
   }
 
   const summaryMap = {
@@ -5521,27 +5563,39 @@ async function syncPartCalEvent(env, part, repairJob) {
   const startMs = zonedToUtc(`${part.action_date}T09:00`, cfg.tz);
   const endMs   = startMs + 30 * 60 * 1000;
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
-  // iCloud returns 412 on blind PUT to an existing resource. Delete first to avoid ETag conflicts.
-  if (curUid) await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404] }).catch(() => {});
-  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
   await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind(uid, part.id).run();
 }
 
 async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, endTime, curUid) {
   if (!date) {
     if (curUid) {
-      const file = curUid.split('@')[0] + '.ics';
+      const file = curUid.split(`-repair-${type}@`)[0] + '.ics';
       await dav(env, 'DELETE', `${cal}${file}`).catch(() => {});
     }
     return '';
   }
-  let uid = curUid;
-  let rawId;
-  if (!uid) {
-    rawId = (await sha256hex(`repair-${type}-${repairJob.id}-${Date.now()}`)).slice(0, 24);
-    uid = `${rawId}-repair-${type}@fb-booking`;
+  let rawId, uid, putHeaders;
+  if (curUid) {
+    rawId = curUid.split(`-repair-${type}@`)[0];
+    uid   = curUid;
+    const pf = await dav(env, 'PROPFIND', `${cal}${rawId}.ics`, {
+      depth: 0,
+      body: `${XML_HEAD}<d:propfind ${NS}><d:prop><d:getetag/></d:prop></d:propfind>`,
+      ok: [404],
+    });
+    if (pf.status === 404) {
+      rawId = (await sha256hex(`repair-${type}-${repairJob.id}-${Date.now()}`)).slice(0, 24);
+      uid   = `${rawId}-repair-${type}@fb-booking`;
+      putHeaders = { 'if-none-match': '*' };
+    } else {
+      const etag = xmlText(xmlOne(pf.text, 'getetag')) || null;
+      putHeaders = etag ? { 'if-match': etag } : {};
+    }
   } else {
-    rawId = uid.split('@')[0];
+    rawId = (await sha256hex(`repair-${type}-${repairJob.id}-${Date.now()}`)).slice(0, 24);
+    uid   = `${rawId}-repair-${type}@fb-booking`;
+    putHeaders = { 'if-none-match': '*' };
   }
   const name = repairJob.customer_name || repairJob.customer_phone;
   const label = type.charAt(0).toUpperCase() + type.slice(1);
@@ -5563,8 +5617,7 @@ async function syncRepairAppt(env, cfg, cal, type, repairJob, date, startTime, e
   const startMs = zonedToUtc(`${date}T${startTime}`, cfg.tz);
   const endMs   = zonedToUtc(endTime.includes('T') ? endTime : `${date}T${endTime}`, cfg.tz);
   const ics = buildEvent({ uid, startMs, endMs, summary, description: desc, tz: cfg.tz });
-  if (curUid) await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404] }).catch(() => {});
-  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics });
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
   return uid;
 }
 
@@ -5585,9 +5638,151 @@ async function syncRepairCalEvents(env, job) {
 
 // ================= Repair Jobs =================
 
-const VALID_STAGES = ['quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
+// 'active' is the Phase 2 collapsed non-terminal stage. The legacy 9-value
+// stages are still accepted for backwards compatibility until the admin UI
+// stops writing them (Phase 3).
+const VALID_STAGES = ['active','quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
 const VALID_PART_STATUSES = ['need_to_order','ordered','following_up','received'];
 const VALID_DELIVERY = ['delivery','pickup'];
+
+// Stuck-list: 8 buckets from REPAIR_REDESIGN.md §6.
+// All queries treat 'now' at Brisbane local (UTC+10, no DST).
+async function repairStuckHandler(req, env) {
+  if (req.method !== 'GET') return jsonResponse({ error: 'method not allowed' }, 405);
+
+  // Bucket 1: Quoted, no deposit, >3 days old
+  const b1 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled')
+      AND (strftime('%s', 'now') - j.created_at) > 3 * 86400
+      AND NOT EXISTS (
+        SELECT 1 FROM repair_payments p
+        WHERE p.job_id = j.id AND p.kind IN ('deposit','transfer')
+      )`).all();
+
+  // Bucket 2: Tentative repair date approaching, no deposit
+  const b2 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled')
+      AND NOT EXISTS (
+        SELECT 1 FROM repair_payments p
+        WHERE p.job_id = j.id AND p.kind IN ('deposit','transfer')
+      )
+      AND EXISTS (
+        SELECT 1 FROM repair_events e
+        WHERE e.job_id = j.id AND e.kind = 'repair' AND e.status = 'tentative'
+          AND e.date >= date('now', '+10 hours')
+          AND e.date <= date('now', '+10 hours', '+3 days')
+      )`).all();
+
+  // Bucket 3: Deposit received, parts not ordered
+  const b3 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled')
+      AND j.no_parts_needed = 0
+      AND EXISTS (
+        SELECT 1 FROM repair_payments p
+        WHERE p.job_id = j.id AND p.kind IN ('deposit','transfer')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM repair_parts pt
+        WHERE pt.repair_job_id = j.id AND pt.status != 'need_to_order'
+      )`).all();
+
+  // Bucket 4: Repair date approaching, parts not all in (BARK push target)
+  const b4 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled')
+      AND j.no_parts_needed = 0
+      AND EXISTS (SELECT 1 FROM repair_events e2 WHERE e2.job_id = j.id AND e2.kind = 'repair')
+      AND EXISTS (SELECT 1 FROM repair_parts pt WHERE pt.repair_job_id = j.id AND pt.status != 'received')
+      AND (
+        EXISTS (
+          SELECT 1 FROM repair_events e
+          WHERE e.job_id = j.id AND e.kind = 'repair'
+            AND e.date >= date('now', '+10 hours')
+            AND e.date <= date('now', '+10 hours', '+2 days')
+        )
+        OR EXISTS (
+          SELECT 1 FROM repair_parts pt
+          JOIN repair_events e ON e.job_id = pt.repair_job_id
+          WHERE pt.repair_job_id = j.id AND e.kind = 'repair'
+            AND pt.eta != '' AND pt.eta > e.date
+        )
+      )`).all();
+
+  // Bucket 5: Ready to schedule the repair (no repair event yet)
+  const b5 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled')
+      AND EXISTS (
+        SELECT 1 FROM repair_payments p
+        WHERE p.job_id = j.id AND p.kind IN ('deposit','transfer')
+      )
+      AND (
+        j.no_parts_needed = 1
+        OR (
+          EXISTS (SELECT 1 FROM repair_parts pt WHERE pt.repair_job_id = j.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM repair_parts pt
+            WHERE pt.repair_job_id = j.id AND pt.status != 'received'
+          )
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM repair_events e
+        WHERE e.job_id = j.id AND e.kind = 'repair'
+      )`).all();
+
+  // Bucket 6: Balance outstanding
+  const b6 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE (j.stage NOT IN ('declined','cancelled'))
+      AND (j.quote_cents + COALESCE(
+            (SELECT SUM(cents) FROM repair_quote_adjustments a WHERE a.job_id = j.id), 0
+          )) > 0
+      AND (j.quote_cents + COALESCE(
+            (SELECT SUM(cents) FROM repair_quote_adjustments a WHERE a.job_id = j.id), 0
+          )) > COALESCE((SELECT SUM(cents) FROM repair_payments p WHERE p.job_id = j.id), 0)
+      AND (
+        j.stage = 'done'
+        OR EXISTS (
+          SELECT 1 FROM repair_events e
+          WHERE e.job_id = j.id AND e.kind = 'repair' AND e.date < date('now', '+10 hours')
+        )
+      )`).all();
+
+  // Bucket 7: Unpriced active jobs
+  const b7 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage NOT IN ('done','declined','cancelled') AND j.quote_cents = 0`).all();
+
+  // Bucket 8: Cancelled jobs with received parts, no disposition
+  const b8 = env.DB.prepare(`
+    SELECT j.* FROM repair_jobs j
+    WHERE j.stage = 'cancelled'
+      AND EXISTS (
+        SELECT 1 FROM repair_parts pt
+        WHERE pt.repair_job_id = j.id
+          AND pt.status = 'received'
+          AND pt.disposition = ''
+      )`).all();
+
+  const [r1, r2, r3, r4, r5, r6, r7, r8] = await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8]);
+
+  return jsonResponse({
+    buckets: {
+      quoted_no_deposit:               r1.results,
+      tentative_date_approaching:      r2.results,
+      deposit_no_parts_ordered:        r3.results,
+      repair_approaching_parts_not_in: r4.results,
+      ready_to_schedule:               r5.results,
+      balance_outstanding:             r6.results,
+      unpriced:                        r7.results,
+      cancelled_parts_on_hand:         r8.results,
+    },
+  });
+}
 
 async function repairsHandler(req, url, env) {
   if (req.method === 'GET') {
@@ -5659,7 +5854,10 @@ async function repairsHandler(req, url, env) {
     if (dropoff_date || repair_date || pickup_date) {
       await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
     }
-    return jsonResponse({ repair: job }, 201);
+    // Refetch so job.*_cal_uid reflects post-sync state; mirror to new tables.
+    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
+    await mirrorJobToNewTables(env, fresh[0]).catch(e => console.error('mirror new tables:', e));
+    return jsonResponse({ repair: fresh[0] }, 201);
   }
 
   return jsonResponse({ error: 'method not allowed' }, 405);
@@ -5670,12 +5868,15 @@ async function repairByIdHandler(req, url, env) {
   if (!Number.isInteger(id)) return jsonResponse({ error: 'invalid id' }, 400);
 
   if (req.method === 'GET') {
-    const [{ results: jobs }, { results: parts }] = await Promise.all([
+    const [{ results: jobs }, { results: parts }, { results: payments }, { results: events }, { results: adjustments }] = await Promise.all([
       env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all(),
       env.DB.prepare('SELECT * FROM repair_parts WHERE repair_job_id = ? ORDER BY created_at').bind(id).all(),
+      env.DB.prepare('SELECT * FROM repair_payments WHERE job_id = ? ORDER BY received_at_date, created_at').bind(id).all(),
+      env.DB.prepare('SELECT * FROM repair_events WHERE job_id = ? ORDER BY date, start_time').bind(id).all(),
+      env.DB.prepare('SELECT * FROM repair_quote_adjustments WHERE job_id = ? ORDER BY applied_at_date, created_at').bind(id).all(),
     ]);
     if (!jobs.length) return jsonResponse({ error: 'not found' }, 404);
-    return jsonResponse({ repair: jobs[0], parts });
+    return jsonResponse({ repair: jobs[0], parts, payments, events, quote_adjustments: adjustments });
   }
 
   if (req.method === 'PUT') {
@@ -5742,7 +5943,10 @@ async function repairByIdHandler(req, url, env) {
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
     const job = results[0];
     await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
-    return jsonResponse({ repair: job });
+    // Refetch so job.*_cal_uid reflects post-sync state; mirror to new tables.
+    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
+    await mirrorJobToNewTables(env, fresh[0]).catch(e => console.error('mirror new tables:', e));
+    return jsonResponse({ repair: fresh[0] });
   }
 
   if (req.method === 'DELETE') {
@@ -5863,6 +6067,366 @@ async function repairPartByIdHandler(req, url, env) {
     }
     await env.DB.prepare('DELETE FROM repair_parts WHERE id = ?').bind(partId).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), repairId).run();
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+// ================= Double-write bridge (Phase 2c) =================
+//
+// During the Phase 2 transition, the admin keeps writing the old columns on
+// repair_jobs (deposit_cents, final_payment_cents, dropoff_date, etc.).
+// This helper mirrors those writes into repair_payments / repair_events so
+// both schemas stay in sync until the admin is rewritten to use the new
+// endpoints directly (Phase 3).
+//
+// Assumption during this window: per (job, kind) there is exactly ONE mirror
+// row (because each job has exactly one deposit / final / dropoff / repair /
+// pickup column). That assumption is only valid while admin edits are the
+// only writer to those kinds. Rows created via the new endpoints are
+// out-of-band for this mirror.
+
+async function mirrorPaymentFromJobColumns(env, jobId, kind, cents, method, atDate, atUnix) {
+  if (!cents || cents === 0) {
+    await env.DB.prepare(`DELETE FROM repair_payments WHERE job_id=? AND kind=?`).bind(jobId, kind).run();
+    return;
+  }
+  const effectiveDate = atDate || todayBrisbaneISO(env);
+  const { results } = await env.DB.prepare(
+    `SELECT id FROM repair_payments WHERE job_id=? AND kind=? LIMIT 1`
+  ).bind(jobId, kind).all();
+  if (results.length) {
+    await env.DB.prepare(
+      `UPDATE repair_payments SET cents=?, method=?, received_at_date=? WHERE id=?`
+    ).bind(cents, method || '', effectiveDate, results[0].id).run();
+  } else {
+    const createdAt = atUnix || Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO repair_payments (job_id,kind,cents,method,received_at_date,note,created_at)
+       VALUES (?,?,?,?,?,?,?)`
+    ).bind(jobId, kind, cents, method || '', effectiveDate, '', createdAt).run();
+  }
+}
+
+async function mirrorEventFromJobColumns(env, jobId, kind, date, startTime, endTime, note, calUid) {
+  if (!date) {
+    await env.DB.prepare(`DELETE FROM repair_events WHERE job_id=? AND kind=?`).bind(jobId, kind).run();
+    return;
+  }
+  const hasDep = await hasDepositForJob(env, jobId);
+  const status = hasDep ? 'confirmed' : 'tentative';
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT id, location FROM repair_events WHERE job_id=? AND kind=? LIMIT 1`
+  ).bind(jobId, kind).all();
+  if (results.length) {
+    await env.DB.prepare(
+      `UPDATE repair_events SET
+         date=?, start_time=?, end_time=?, status=?, note=?, cal_uid=?, updated_at=?
+       WHERE id=?`
+    ).bind(date, startTime || '', endTime || '', status, note || '', calUid || '', now, results[0].id).run();
+  } else {
+    const location = '';
+    const onCalendar = defaultOnCalendar(kind, location);
+    await env.DB.prepare(
+      `INSERT INTO repair_events
+       (job_id,kind,date,start_time,end_time,location,status,note,on_calendar,cal_uid,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(jobId, kind, date, startTime || '', endTime || '', location, status, note || '', onCalendar, calUid || '', now, now).run();
+  }
+}
+
+async function mirrorJobToNewTables(env, job) {
+  await mirrorPaymentFromJobColumns(env, job.id, 'deposit', job.deposit_cents, job.deposit_method, job.deposit_at_date, job.deposit_at);
+  await mirrorPaymentFromJobColumns(env, job.id, 'final',   job.final_payment_cents, job.final_payment_method, job.final_paid_at_date, job.final_paid_at);
+  await mirrorEventFromJobColumns(env, job.id, 'dropoff', job.dropoff_date, job.dropoff_time, '', job.dropoff_note, job.dropoff_cal_uid);
+  await mirrorEventFromJobColumns(env, job.id, 'repair',  job.repair_date,  job.repair_start_time, job.repair_end_time, job.repair_note, job.repair_cal_uid);
+  await mirrorEventFromJobColumns(env, job.id, 'pickup',  job.pickup_date,  job.pickup_time, '', job.pickup_note, job.pickup_cal_uid);
+}
+
+// ================= Repair Payments =================
+
+const VALID_PAYMENT_KINDS = ['deposit','final','partial','refund','transfer'];
+
+function todayBrisbaneISO(env) {
+  const { y, m, d } = todayInTz(env.TIMEZONE || 'Australia/Brisbane');
+  return `${y}-${pad(m)}-${pad(d)}`;
+}
+
+async function repairPaymentsHandler(req, url, env) {
+  const jobId = Number(url.pathname.split('/')[3]);
+  if (!Number.isInteger(jobId)) return jsonResponse({ error: 'invalid repair id' }, 400);
+
+  if (req.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_payments WHERE job_id = ? ORDER BY received_at_date, created_at'
+    ).bind(jobId).all();
+    return jsonResponse({ payments: results });
+  }
+
+  if (req.method === 'POST') {
+    const { results: job } = await env.DB.prepare('SELECT id FROM repair_jobs WHERE id = ?').bind(jobId).all();
+    if (!job.length) return jsonResponse({ error: 'repair job not found' }, 404);
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const { kind, cents, method = '', received_at_date = todayBrisbaneISO(env), note = '' } = body;
+    if (!VALID_PAYMENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
+    if (typeof cents !== 'number' || !Number.isFinite(cents)) return jsonResponse({ error: 'invalid cents' }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    const { meta } = await env.DB.prepare(
+      `INSERT INTO repair_payments (job_id,kind,cents,method,received_at_date,note,created_at)
+       VALUES (?,?,?,?,?,?,?)`
+    ).bind(jobId, kind, cents, method, received_at_date, note, now).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_payments WHERE id=?').bind(meta.last_row_id).all();
+
+    // Promote any tentative repair events on this job to confirmed when deposit/transfer is recorded.
+    if (kind === 'deposit' || kind === 'transfer') {
+      await promoteTentativeEvents(env, jobId);
+    }
+    return jsonResponse({ payment: results[0] }, 201);
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairPaymentByIdHandler(req, url, env) {
+  const parts = url.pathname.split('/');
+  const jobId = Number(parts[3]);
+  const paymentId = Number(parts[5]);
+  if (!Number.isInteger(jobId) || !Number.isInteger(paymentId)) return jsonResponse({ error: 'invalid id' }, 400);
+
+  if (req.method === 'PUT') {
+    const { results: existing } = await env.DB.prepare(
+      'SELECT * FROM repair_payments WHERE id=? AND job_id=?'
+    ).bind(paymentId, jobId).all();
+    if (!existing.length) return jsonResponse({ error: 'not found' }, 404);
+    const cur = existing[0];
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const kind = body.kind ?? cur.kind;
+    if (!VALID_PAYMENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
+    await env.DB.prepare(
+      `UPDATE repair_payments SET kind=?,cents=?,method=?,received_at_date=?,note=? WHERE id=?`
+    ).bind(
+      kind,
+      body.cents ?? cur.cents,
+      body.method ?? cur.method,
+      body.received_at_date ?? cur.received_at_date,
+      body.note ?? cur.note,
+      paymentId,
+    ).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_payments WHERE id=?').bind(paymentId).all();
+    return jsonResponse({ payment: results[0] });
+  }
+
+  if (req.method === 'DELETE') {
+    const { results } = await env.DB.prepare(
+      'SELECT id FROM repair_payments WHERE id=? AND job_id=?'
+    ).bind(paymentId, jobId).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    await env.DB.prepare('DELETE FROM repair_payments WHERE id=?').bind(paymentId).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+// ================= Repair Events =================
+
+const VALID_EVENT_KINDS = ['dropoff','repair','pickup','part_pickup','custom'];
+const VALID_EVENT_STATUSES = ['tentative','confirmed'];
+
+// Default on_calendar per §2.3.1: repair always on; others on iff location is set.
+function defaultOnCalendar(kind, location) {
+  if (kind === 'repair') return 1;
+  return location && location.trim() ? 1 : 0;
+}
+
+async function hasDepositForJob(env, jobId) {
+  const { results } = await env.DB.prepare(
+    `SELECT 1 FROM repair_payments WHERE job_id=? AND kind IN ('deposit','transfer') LIMIT 1`
+  ).bind(jobId).all();
+  return results.length > 0;
+}
+
+async function promoteTentativeEvents(env, jobId) {
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE repair_events SET status='confirmed', updated_at=? WHERE job_id=? AND status='tentative'`
+  ).bind(now, jobId).run();
+  // TODO Phase 2d: resync the affected events to strip the '?' prefix from iCal summaries.
+}
+
+async function repairEventsHandler(req, url, env) {
+  const jobId = Number(url.pathname.split('/')[3]);
+  if (!Number.isInteger(jobId)) return jsonResponse({ error: 'invalid repair id' }, 400);
+
+  if (req.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_events WHERE job_id = ? ORDER BY date, start_time'
+    ).bind(jobId).all();
+    return jsonResponse({ events: results });
+  }
+
+  if (req.method === 'POST') {
+    const { results: job } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(jobId).all();
+    if (!job.length) return jsonResponse({ error: 'repair job not found' }, 404);
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const {
+      kind, date, start_time = '', end_time = '', note = '',
+      location = job[0].address || '',
+    } = body;
+    if (!VALID_EVENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
+    if (!date) return jsonResponse({ error: 'date required' }, 400);
+    const hasDep = await hasDepositForJob(env, jobId);
+    const status = body.status ?? (hasDep ? 'confirmed' : 'tentative');
+    if (!VALID_EVENT_STATUSES.includes(status)) return jsonResponse({ error: 'invalid status' }, 400);
+    const on_calendar = body.on_calendar !== undefined
+      ? (body.on_calendar ? 1 : 0)
+      : defaultOnCalendar(kind, location);
+    const now = Date.now();
+    const { meta } = await env.DB.prepare(
+      `INSERT INTO repair_events
+       (job_id,kind,date,start_time,end_time,location,status,note,on_calendar,cal_uid,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(jobId, kind, date, start_time, end_time, location, status, note, on_calendar, '', now, now).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(meta.last_row_id).all();
+    // TODO Phase 2d: call syncJobEvent if on_calendar=1.
+    return jsonResponse({ event: results[0] }, 201);
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairEventByIdHandler(req, url, env) {
+  const parts = url.pathname.split('/');
+  const jobId = Number(parts[3]);
+  const eventId = Number(parts[5]);
+  if (!Number.isInteger(jobId) || !Number.isInteger(eventId)) return jsonResponse({ error: 'invalid id' }, 400);
+
+  if (req.method === 'PUT') {
+    const { results: existing } = await env.DB.prepare(
+      'SELECT * FROM repair_events WHERE id=? AND job_id=?'
+    ).bind(eventId, jobId).all();
+    if (!existing.length) return jsonResponse({ error: 'not found' }, 404);
+    const cur = existing[0];
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const kind = body.kind ?? cur.kind;
+    const status = body.status ?? cur.status;
+    if (!VALID_EVENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
+    if (!VALID_EVENT_STATUSES.includes(status)) return jsonResponse({ error: 'invalid status' }, 400);
+    const now = Date.now();
+    await env.DB.prepare(
+      `UPDATE repair_events SET
+         kind=?,date=?,start_time=?,end_time=?,location=?,status=?,note=?,on_calendar=?,updated_at=?
+       WHERE id=?`
+    ).bind(
+      kind,
+      body.date ?? cur.date,
+      body.start_time ?? cur.start_time,
+      body.end_time ?? cur.end_time,
+      body.location ?? cur.location,
+      status,
+      body.note ?? cur.note,
+      body.on_calendar !== undefined ? (body.on_calendar ? 1 : 0) : cur.on_calendar,
+      now,
+      eventId,
+    ).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(eventId).all();
+    // TODO Phase 2d: call syncJobEvent.
+    return jsonResponse({ event: results[0] });
+  }
+
+  if (req.method === 'DELETE') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_events WHERE id=? AND job_id=?'
+    ).bind(eventId, jobId).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    // TODO Phase 2d: if cal_uid set and on_calendar=1, delete iCloud event.
+    await env.DB.prepare('DELETE FROM repair_events WHERE id=?').bind(eventId).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+// ================= Repair Quote Adjustments =================
+
+async function repairQuoteAdjustmentsHandler(req, url, env) {
+  const jobId = Number(url.pathname.split('/')[3]);
+  if (!Number.isInteger(jobId)) return jsonResponse({ error: 'invalid repair id' }, 400);
+
+  if (req.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_quote_adjustments WHERE job_id = ? ORDER BY applied_at_date, created_at'
+    ).bind(jobId).all();
+    return jsonResponse({ quote_adjustments: results });
+  }
+
+  if (req.method === 'POST') {
+    const { results: job } = await env.DB.prepare('SELECT id FROM repair_jobs WHERE id = ?').bind(jobId).all();
+    if (!job.length) return jsonResponse({ error: 'repair job not found' }, 404);
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const { cents, reason = '', applied_at_date = todayBrisbaneISO(env) } = body;
+    if (typeof cents !== 'number' || !Number.isFinite(cents) || cents === 0) {
+      return jsonResponse({ error: 'cents must be a non-zero number' }, 400);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const { meta } = await env.DB.prepare(
+      `INSERT INTO repair_quote_adjustments (job_id,cents,reason,applied_at_date,created_at)
+       VALUES (?,?,?,?,?)`
+    ).bind(jobId, cents, reason, applied_at_date, now).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_quote_adjustments WHERE id=?').bind(meta.last_row_id).all();
+    return jsonResponse({ adjustment: results[0] }, 201);
+  }
+
+  return jsonResponse({ error: 'method not allowed' }, 405);
+}
+
+async function repairQuoteAdjustmentByIdHandler(req, url, env) {
+  const parts = url.pathname.split('/');
+  const jobId = Number(parts[3]);
+  const adjId = Number(parts[5]);
+  if (!Number.isInteger(jobId) || !Number.isInteger(adjId)) return jsonResponse({ error: 'invalid id' }, 400);
+
+  if (req.method === 'PUT') {
+    const { results: existing } = await env.DB.prepare(
+      'SELECT * FROM repair_quote_adjustments WHERE id=? AND job_id=?'
+    ).bind(adjId, jobId).all();
+    if (!existing.length) return jsonResponse({ error: 'not found' }, 404);
+    const cur = existing[0];
+    let body;
+    try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
+    const cents = body.cents ?? cur.cents;
+    if (typeof cents !== 'number' || !Number.isFinite(cents) || cents === 0) {
+      return jsonResponse({ error: 'cents must be a non-zero number' }, 400);
+    }
+    await env.DB.prepare(
+      `UPDATE repair_quote_adjustments SET cents=?,reason=?,applied_at_date=? WHERE id=?`
+    ).bind(cents, body.reason ?? cur.reason, body.applied_at_date ?? cur.applied_at_date, adjId).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
+    const { results } = await env.DB.prepare('SELECT * FROM repair_quote_adjustments WHERE id=?').bind(adjId).all();
+    return jsonResponse({ adjustment: results[0] });
+  }
+
+  if (req.method === 'DELETE') {
+    const { results } = await env.DB.prepare(
+      'SELECT id FROM repair_quote_adjustments WHERE id=? AND job_id=?'
+    ).bind(adjId, jobId).all();
+    if (!results.length) return jsonResponse({ error: 'not found' }, 404);
+    await env.DB.prepare('DELETE FROM repair_quote_adjustments WHERE id=?').bind(adjId).run();
+    await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
     return jsonResponse({ ok: true });
   }
 
