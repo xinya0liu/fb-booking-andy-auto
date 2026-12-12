@@ -147,6 +147,18 @@ export default {
       return refrigerantPricesHandler(req, env);
     }
     // Repair jobs
+    if (url.pathname === '/api/repairs/sync/cleanup' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairSyncCleanupHandler(req, env);
+    }
+    if (url.pathname === '/api/repairs/sync/audit' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairSyncAuditHandler(req, env);
+    }
+    if (url.pathname === '/api/repairs/sync/delete-orphans' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return repairSyncDeleteOrphansHandler(req, env);
+    }
     if (url.pathname === '/api/repairs/stuck' &&
         url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
       return repairStuckHandler(req, env);
@@ -5512,6 +5524,21 @@ function addHours(hhmm, h) {
 }
 
 async function syncPartCalEvent(env, part, repairJob) {
+  // Phase 2d: parts no longer sync to iCloud. If a legacy cal_uid still
+  // exists on the row, best-effort delete the stale iCloud event and clear
+  // the field. Future part edits are no-ops here.
+  if (!part || !part.cal_uid) return;
+  try {
+    const cal = await calendarUrl(env);
+    const rawId = part.cal_uid.split('-')[0];
+    await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404, 412] }).catch(() => {});
+    await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind('', part.id).run();
+  } catch (e) {
+    console.error('syncPartCalEvent (legacy cleanup):', e);
+  }
+}
+
+async function _legacy_syncPartCalEvent_unused(env, part, repairJob) {
   const cfg = config(env);
   const cal = await calendarUrl(env);
   const curUid = part.cal_uid || '';
@@ -5644,6 +5671,155 @@ async function syncRepairCalEvents(env, job) {
 const VALID_STAGES = ['active','quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
 const VALID_PART_STATUSES = ['need_to_order','ordered','following_up','received'];
 const VALID_DELIVERY = ['delivery','pickup'];
+
+// §5.3 one-time cleanup: converge every existing repair_event to the new
+// §2.3.1 calendar rule, and strip legacy per-part iCloud events.
+//
+// Strategy: syncJobEvent is self-correcting (on_calendar=0 deletes iCloud
+// event; on_calendar=1 upserts). We also reset on_calendar per the §2.3.1
+// default rule for every row so that previously backfilled dropoff/pickup
+// events (which had on_calendar=1 because the legacy *_cal_uid was set) get
+// re-evaluated under the new rule.
+//
+// This endpoint is safe to re-run.
+async function repairSyncCleanupHandler(req, env) {
+  if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
+
+  const result = { events_resynced: 0, parts_cleared: 0, errors: [] };
+
+  // 1. Re-apply §2.3.1 default on_calendar for every event.
+  //    (Users who want an override must set on_calendar=1 via the new API.)
+  const { results: events } = await env.DB.prepare(
+    `SELECT * FROM repair_events`
+  ).all();
+  for (const e of events) {
+    const expected = defaultOnCalendar(e.kind, e.location);
+    if (e.on_calendar !== expected) {
+      await env.DB.prepare('UPDATE repair_events SET on_calendar=?, updated_at=? WHERE id=?')
+        .bind(expected, Date.now(), e.id).run();
+      e.on_calendar = expected;
+    }
+  }
+
+  // 2. For each event, run syncJobEvent so iCloud reflects the current
+  //    on_calendar/status/summary. on_calendar=0 deletes, on_calendar=1 upserts.
+  //    Group by job_id to minimize job-row fetches.
+  const byJob = new Map();
+  for (const e of events) {
+    if (!byJob.has(e.job_id)) byJob.set(e.job_id, []);
+    byJob.get(e.job_id).push(e);
+  }
+  for (const [jobId, es] of byJob) {
+    const { results: jobs } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(jobId).all();
+    if (!jobs.length) continue;
+    for (const e of es) {
+      try {
+        await syncJobEvent(env, e, jobs[0]);
+        result.events_resynced++;
+      } catch (err) {
+        result.errors.push(`event ${e.id} (job ${jobId}): ${String(err).slice(0, 200)}`);
+      }
+    }
+  }
+
+  // 3. Delete all per-part iCloud events (parts no longer sync).
+  const { results: parts } = await env.DB.prepare(
+    `SELECT id, cal_uid FROM repair_parts WHERE cal_uid != ''`
+  ).all();
+  const cal = await calendarUrl(env);
+  for (const p of parts) {
+    try {
+      const rawId = p.cal_uid.split('@')[0];
+      await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404, 412] }).catch(() => {});
+      await env.DB.prepare('UPDATE repair_parts SET cal_uid=? WHERE id=?').bind('', p.id).run();
+      result.parts_cleared++;
+    } catch (err) {
+      result.errors.push(`part ${p.id}: ${String(err).slice(0, 200)}`);
+    }
+  }
+
+  return jsonResponse(result);
+}
+
+// Audit iCloud for repair-related events. Returns everything whose UID
+// contains '-repair-' / '-part@' / '-job-event@' so we can spot orphans
+// (events in iCloud whose UID is not tracked in D1).
+async function repairSyncAuditHandler(req, env) {
+  if (req.method !== 'GET') return jsonResponse({ error: 'method not allowed' }, 405);
+  const cal = await calendarUrl(env);
+  const now = Date.now();
+  // Look back 60 days and forward 400 days.
+  const start = utcStamp(now - 60 * 864e5);
+  const end = utcStamp(now + 400 * 864e5);
+  const r = await dav(env, 'REPORT', cal, {
+    depth: 1,
+    body: `${XML_HEAD}<c:calendar-query ${NS}><d:prop><d:getetag/><c:calendar-data/></d:prop>` +
+      `<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">` +
+      `<c:time-range start="${start}" end="${end}"/>` +
+      `</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`,
+  });
+
+  // "Known" = current pointers from the new-schema tables only.
+  // Legacy repair_jobs.*_cal_uid columns are NOT treated as known — any
+  // iCloud event they still point to is a duplicate of the one in
+  // repair_events.cal_uid and should be deleted.
+  const [{ results: eventUids }, { results: partUids }] = await Promise.all([
+    env.DB.prepare(`SELECT cal_uid FROM repair_events WHERE cal_uid != ''`).all(),
+    env.DB.prepare(`SELECT cal_uid FROM repair_parts WHERE cal_uid != ''`).all(),
+  ]);
+  const known = new Set();
+  for (const r of eventUids) known.add(r.cal_uid);
+  for (const r of partUids) known.add(r.cal_uid);
+
+  const items = [];
+  for (const resp of xmlAll(r.text, 'response')) {
+    const ics = xmlText(xmlOne(resp, 'calendar-data'));
+    if (!ics.includes('BEGIN:VEVENT')) continue;
+    const parsed = parseEvent(ics, (env.TIMEZONE || 'Australia/Brisbane'));
+    const uid = parsed.uid || '';
+    // Filter: only ours
+    const isOurs = /-repair-|-part@|-job-event@/.test(uid);
+    if (!isOurs) continue;
+    const href = new URL(xmlText(xmlOne(resp, 'href')), cal).href;
+    items.push({
+      uid,
+      summary: parsed.summary || '',
+      start: parsed.startMs ? new Date(parsed.startMs).toISOString() : '',
+      location: parsed.location || '',
+      href,
+      known: known.has(uid),
+    });
+  }
+  items.sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+  return jsonResponse({
+    total: items.length,
+    known_count: items.filter(i => i.known).length,
+    orphan_count: items.filter(i => !i.known).length,
+    items,
+  });
+}
+
+// Delete all orphan iCloud events (those returned by audit as known=false).
+async function repairSyncDeleteOrphansHandler(req, env) {
+  if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
+  // Reuse the audit logic.
+  const audit = await repairSyncAuditHandler({ method: 'GET' }, env);
+  const data = await audit.json();
+  const result = { deleted: 0, errors: [] };
+  for (const item of data.items) {
+    if (item.known) continue;
+    try {
+      await dav(env, 'DELETE', item.href, { ok: [404] });
+      result.deleted++;
+    } catch (e) {
+      result.errors.push(`${item.uid}: ${String(e).slice(0, 150)}`);
+    }
+  }
+  // Also clear the legacy *_cal_uid columns — they only point at events
+  // we've just deleted (or at nothing).
+  await env.DB.prepare(`UPDATE repair_jobs SET dropoff_cal_uid='', repair_cal_uid='', pickup_cal_uid=''`).run();
+  return jsonResponse(result);
+}
 
 // Stuck-list: 8 buckets from REPAIR_REDESIGN.md §6.
 // All queries treat 'now' at Brisbane local (UTC+10, no DST).
@@ -5851,12 +6027,11 @@ async function repairsHandler(req, url, env) {
     const id = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
     const job = results[0];
-    if (dropoff_date || repair_date || pickup_date) {
-      await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
-    }
-    // Refetch so job.*_cal_uid reflects post-sync state; mirror to new tables.
+    // Mirror legacy columns into repair_events / repair_payments, then let
+    // syncJobEvent (which operates on repair_events) do all iCloud writes.
+    await mirrorJobToNewTables(env, job).catch(e => console.error('mirror new tables:', e));
+    await syncAllJobEvents(env, id).catch(e => console.error('syncAllJobEvents:', e));
     const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    await mirrorJobToNewTables(env, fresh[0]).catch(e => console.error('mirror new tables:', e));
     return jsonResponse({ repair: fresh[0] }, 201);
   }
 
@@ -5942,10 +6117,11 @@ async function repairByIdHandler(req, url, env) {
     ).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
     const job = results[0];
-    await syncRepairCalEvents(env, job).catch(e => console.error('cal sync:', e));
-    // Refetch so job.*_cal_uid reflects post-sync state; mirror to new tables.
+    // Mirror legacy columns into repair_events / repair_payments, then let
+    // syncJobEvent (which operates on repair_events) do all iCloud writes.
+    await mirrorJobToNewTables(env, job).catch(e => console.error('mirror new tables:', e));
+    await syncAllJobEvents(env, id).catch(e => console.error('syncAllJobEvents:', e));
     const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    await mirrorJobToNewTables(env, fresh[0]).catch(e => console.error('mirror new tables:', e));
     return jsonResponse({ repair: fresh[0] });
   }
 
@@ -6073,6 +6249,122 @@ async function repairPartByIdHandler(req, url, env) {
   return jsonResponse({ error: 'method not allowed' }, 405);
 }
 
+// ================= Job event CalDAV sync (Phase 2d) =================
+//
+// syncJobEvent is the ONLY sync path to iCloud for repair-related events.
+// It operates on a repair_events row (not on repair_jobs columns).
+//
+// - on_calendar=0 → delete any existing iCloud event, clear cal_uid.
+// - on_calendar=1 → PROPFIND to get ETag (if cal_uid known), then PUT.
+//   PROPFIND 404 → external deletion → regenerate uid, PUT with If-None-Match.
+//   No cal_uid → new uid, PUT with If-None-Match.
+//
+// Summary gets a '?' prefix when status='tentative'.
+
+function buildJobEventSummary(event, job) {
+  const prefix = event.status === 'tentative' ? '? ' : '';
+  const rego = job.rego ? ` · ${job.rego}` : '';
+  const vehicle = job.vehicle ? ` · ${job.vehicle}` : '';
+  switch (event.kind) {
+    case 'repair':
+      return `${prefix}🔧${rego}${vehicle}`.trim() || `${prefix}🔧 Repair`;
+    case 'dropoff':
+      return `${prefix}📥 Dropoff${rego}${vehicle}`;
+    case 'pickup':
+      return `${prefix}🚗 Pickup${rego}${vehicle}`;
+    case 'part_pickup':
+      return `${prefix}📦 Collect${event.note ? ' · ' + event.note : ''}`;
+    case 'custom':
+      return `${prefix}${event.note || 'Event'}`;
+  }
+  return `${prefix}${event.kind}`;
+}
+
+function buildJobEventDescription(event, job) {
+  const lines = [];
+  if (job.description) lines.push(job.description);
+  if (event.note && event.note !== job.description) lines.push(event.note);
+  const who = job.customer_name || job.customer_phone;
+  if (who) lines.push(who);
+  if (job.customer_phone && job.customer_phone !== who) lines.push(`sms:${job.customer_phone}`);
+  if (job.quote_cents) lines.push(`Quote $${(job.quote_cents / 100).toFixed(0)}`);
+  return lines.join('\n');
+}
+
+async function syncJobEvent(env, event, job) {
+  const cfg = config(env);
+  const cal = await calendarUrl(env);
+
+  // Not on calendar → ensure iCloud event is gone.
+  if (!event.on_calendar) {
+    if (event.cal_uid) {
+      // UID format: `<24hex>-<kind suffix>@fb-booking`. Filename is `<24hex>.ics`.
+      const rawId = event.cal_uid.split('-')[0];
+      await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404, 412] }).catch(() => {});
+      await env.DB.prepare('UPDATE repair_events SET cal_uid=?, updated_at=? WHERE id=?')
+        .bind('', Date.now(), event.id).run();
+    }
+    return;
+  }
+
+  // On calendar → upsert.
+  if (!event.date) throw new Error('syncJobEvent: event has no date');
+  const startTime = event.start_time || '09:00';
+  const startMs = zonedToUtc(`${event.date}T${startTime}`, cfg.tz);
+  const endMs = event.end_time
+    ? zonedToUtc(`${event.date}T${event.end_time}`, cfg.tz)
+    : startMs + 60 * 60 * 1000;
+  const summary = buildJobEventSummary(event, job);
+  const description = buildJobEventDescription(event, job);
+  const location = event.location || '';
+
+  let uid, rawId, putHeaders;
+  if (event.cal_uid) {
+    uid = event.cal_uid;
+    // UID format: `<24hex>-<kind suffix>@fb-booking`. Filename is `<24hex>.ics`.
+    rawId = uid.split('-')[0];
+    const pf = await dav(env, 'PROPFIND', `${cal}${rawId}.ics`, {
+      depth: 0,
+      body: `${XML_HEAD}<d:propfind ${NS}><d:prop><d:getetag/></d:prop></d:propfind>`,
+      ok: [404],
+    });
+    if (pf.status === 404) {
+      rawId = (await sha256hex(`job-event-${event.id}-${Date.now()}`)).slice(0, 24);
+      uid = `${rawId}-job-event@fb-booking`;
+      putHeaders = { 'if-none-match': '*' };
+    } else {
+      const etag = xmlText(xmlOne(pf.text, 'getetag')) || null;
+      putHeaders = etag ? { 'if-match': etag } : {};
+    }
+  } else {
+    rawId = (await sha256hex(`job-event-${event.id}-${Date.now()}`)).slice(0, 24);
+    uid = `${rawId}-job-event@fb-booking`;
+    putHeaders = { 'if-none-match': '*' };
+  }
+
+  const ics = buildEvent({ uid, startMs, endMs, summary, description, location, tz: cfg.tz });
+  await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
+  if (uid !== event.cal_uid) {
+    await env.DB.prepare('UPDATE repair_events SET cal_uid=?, updated_at=? WHERE id=?')
+      .bind(uid, Date.now(), event.id).run();
+  }
+}
+
+// Sync every event belonging to a job. Called from the double-write bridge
+// after mirrorJobToNewTables so repair_events is fresh.
+async function syncAllJobEvents(env, jobId) {
+  const [{ results: events }, { results: jobs }] = await Promise.all([
+    env.DB.prepare('SELECT * FROM repair_events WHERE job_id=?').bind(jobId).all(),
+    env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(jobId).all(),
+  ]);
+  if (!jobs.length) return;
+  const job = jobs[0];
+  for (const e of events) {
+    try { await syncJobEvent(env, e, job); }
+    catch (err) { console.error(`syncJobEvent job=${jobId} event=${e.id}:`, err); }
+  }
+}
+
 // ================= Double-write bridge (Phase 2c) =================
 //
 // During the Phase 2 transition, the admin keeps writing the old columns on
@@ -6118,14 +6410,17 @@ async function mirrorEventFromJobColumns(env, jobId, kind, date, startTime, endT
   const status = hasDep ? 'confirmed' : 'tentative';
   const now = Date.now();
   const { results } = await env.DB.prepare(
-    `SELECT id, location FROM repair_events WHERE job_id=? AND kind=? LIMIT 1`
+    `SELECT id, location, cal_uid FROM repair_events WHERE job_id=? AND kind=? LIMIT 1`
   ).bind(jobId, kind).all();
   if (results.length) {
+    // Preserve existing cal_uid (syncJobEvent may have rotated it). Only fall
+    // back to the legacy *_cal_uid column if the mirror row has none.
+    const effectiveCalUid = results[0].cal_uid || calUid || '';
     await env.DB.prepare(
       `UPDATE repair_events SET
          date=?, start_time=?, end_time=?, status=?, note=?, cal_uid=?, updated_at=?
        WHERE id=?`
-    ).bind(date, startTime || '', endTime || '', status, note || '', calUid || '', now, results[0].id).run();
+    ).bind(date, startTime || '', endTime || '', status, note || '', effectiveCalUid, now, results[0].id).run();
   } else {
     const location = '';
     const onCalendar = defaultOnCalendar(kind, location);
@@ -6258,7 +6553,8 @@ async function promoteTentativeEvents(env, jobId) {
   await env.DB.prepare(
     `UPDATE repair_events SET status='confirmed', updated_at=? WHERE job_id=? AND status='tentative'`
   ).bind(now, jobId).run();
-  // TODO Phase 2d: resync the affected events to strip the '?' prefix from iCal summaries.
+  // Resync so the '?' prefix is stripped from iCal summaries.
+  await syncAllJobEvents(env, jobId).catch(e => console.error('promoteTentativeEvents resync:', e));
 }
 
 async function repairEventsHandler(req, url, env) {
@@ -6297,8 +6593,11 @@ async function repairEventsHandler(req, url, env) {
     ).bind(jobId, kind, date, start_time, end_time, location, status, note, on_calendar, '', now, now).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, jobId).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(meta.last_row_id).all();
-    // TODO Phase 2d: call syncJobEvent if on_calendar=1.
-    return jsonResponse({ event: results[0] }, 201);
+    let calSyncError = null;
+    try { await syncJobEvent(env, results[0], job[0]); }
+    catch (e) { calSyncError = String(e); console.error('syncJobEvent (POST):', e); }
+    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(meta.last_row_id).all();
+    return jsonResponse({ event: fresh[0], cal_sync_error: calSyncError }, 201);
   }
 
   return jsonResponse({ error: 'method not allowed' }, 405);
@@ -6341,8 +6640,12 @@ async function repairEventByIdHandler(req, url, env) {
     ).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, jobId).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(eventId).all();
-    // TODO Phase 2d: call syncJobEvent.
-    return jsonResponse({ event: results[0] });
+    const { results: jobs } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id=?').bind(jobId).all();
+    let calSyncError = null;
+    try { await syncJobEvent(env, results[0], jobs[0]); }
+    catch (e) { calSyncError = String(e); console.error('syncJobEvent (PUT):', e); }
+    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_events WHERE id=?').bind(eventId).all();
+    return jsonResponse({ event: fresh[0], cal_sync_error: calSyncError });
   }
 
   if (req.method === 'DELETE') {
@@ -6350,10 +6653,18 @@ async function repairEventByIdHandler(req, url, env) {
       'SELECT * FROM repair_events WHERE id=? AND job_id=?'
     ).bind(eventId, jobId).all();
     if (!results.length) return jsonResponse({ error: 'not found' }, 404);
-    // TODO Phase 2d: if cal_uid set and on_calendar=1, delete iCloud event.
+    // Delete the iCloud event first (best-effort), then the DB row.
+    let calSyncError = null;
+    if (results[0].cal_uid && results[0].on_calendar) {
+      try {
+        const cal = await calendarUrl(env);
+        const rawId = results[0].cal_uid.split('-')[0];
+        await dav(env, 'DELETE', `${cal}${rawId}.ics`, { ok: [404, 412] }).catch(() => {});
+      } catch (e) { calSyncError = String(e); console.error('syncJobEvent (DELETE):', e); }
+    }
     await env.DB.prepare('DELETE FROM repair_events WHERE id=?').bind(eventId).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
-    return jsonResponse({ ok: true });
+    return jsonResponse({ ok: true, cal_sync_error: calSyncError });
   }
 
   return jsonResponse({ error: 'method not allowed' }, 405);
