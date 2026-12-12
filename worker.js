@@ -2915,11 +2915,18 @@ async function reportPage(req, url, env) {
            AND COALESCE(service_date_ms, paid_at * 1000) <  ?
          ORDER BY COALESCE(service_date_ms, paid_at * 1000) ASC`
     ).bind(startMs, endMs).all(),
+    // Phase 3e-ii: repair final_payment_* columns are gone. Query the
+    // repair_payments table instead. Include deposit/final/partial/transfer
+    // (any positive money in). Refunds carry negative cents and are
+    // included so the running total reflects net revenue. The 'transfer'
+    // kind represents money moved from the origin regas booking to a
+    // repair — that money is already counted via bookings_meta on the
+    // regas side, so we exclude it here to avoid double-counting.
     env.DB.prepare(
-      `SELECT final_payment_cents, final_payment_method, final_paid_at_date
-         FROM repair_jobs
-         WHERE final_payment_cents > 0
-           AND final_paid_at >= ? AND final_paid_at < ?`
+      `SELECT cents, method, received_at_date
+         FROM repair_payments
+         WHERE kind IN ('deposit','final','partial','refund')
+           AND created_at >= ? AND created_at < ?`
     ).bind(startSec, endSec).all(),
   ]);
 
@@ -2930,20 +2937,20 @@ async function reportPage(req, url, env) {
   const byDay = new Map();    // 'YYYY-MM-DD' → {count, collected}
   const byMethod = { cash: 0, payid: 0, mixed: 0, unpaid: 0 };
 
-  // Merge repair final payments into aggregations
+  // Merge repair payments into aggregations.
   for (const rp of repairPayments) {
-    const amt = rp.final_payment_cents || 0;
+    const amt = rp.cents || 0;
     collected += amt;
     repairCollected += amt;
     repairCount++;
-    if (rp.final_payment_method === 'cash') { cash += amt; byMethod.cash++; repairCash += amt; }
-    else if (rp.final_payment_method === 'payid') { payid += amt; byMethod.payid++; repairPayid += amt; }
-    const dayKey = rp.final_paid_at_date || '';
+    if (rp.method === 'cash') { cash += amt; byMethod.cash++; repairCash += amt; }
+    else if (rp.method === 'payid') { payid += amt; byMethod.payid++; repairPayid += amt; }
+    const dayKey = rp.received_at_date || '';
     if (dayKey) {
       const bucket = byDay.get(dayKey) || { count: 0, collected: 0, cash: 0, payid: 0, unpaid: 0 };
       bucket.collected += amt;
-      if (rp.final_payment_method === 'cash') bucket.cash += amt;
-      else if (rp.final_payment_method === 'payid') bucket.payid += amt;
+      if (rp.method === 'cash') bucket.cash += amt;
+      else if (rp.method === 'payid') bucket.payid += amt;
       byDay.set(dayKey, bucket);
     }
   }
