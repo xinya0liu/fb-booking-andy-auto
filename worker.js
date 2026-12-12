@@ -6031,7 +6031,7 @@ async function repairsHandler(req, url, env) {
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
-      const [{ results: parts }, { results: events }, { results: payments }] = await Promise.all([
+      const [{ results: parts }, { results: events }, { results: payments }, { results: totals }] = await Promise.all([
         env.DB.prepare(
           `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
         ).bind(...jobIds, date).all(),
@@ -6041,7 +6041,12 @@ async function repairsHandler(req, url, env) {
         env.DB.prepare(
           `SELECT * FROM repair_payments WHERE job_id IN (${placeholders}) AND received_at_date = ?`
         ).bind(...jobIds, date).all(),
+        env.DB.prepare(
+          `SELECT job_id, SUM(cents) AS total FROM repair_payments WHERE job_id IN (${placeholders}) GROUP BY job_id`
+        ).bind(...jobIds).all(),
       ]);
+      const totalsMap = new Map();
+      for (const t of totals) totalsMap.set(t.job_id, t.total);
       const partsMap = new Map();
       for (const p of parts) {
         if (!partsMap.has(p.repair_job_id)) partsMap.set(p.repair_job_id, []);
@@ -6063,6 +6068,7 @@ async function repairsHandler(req, url, env) {
           action_parts: partsMap.get(j.id) || [],
           today_events: eventsMap.get(j.id) || [],
           today_payments: paymentsMap.get(j.id) || [],
+          paid_total_cents: totalsMap.get(j.id) || 0,
         })),
       });
     }
