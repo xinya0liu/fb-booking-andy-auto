@@ -5711,10 +5711,10 @@ async function syncRepairCalEvents(env, job) {
 
 // ================= Repair Jobs =================
 
-// 'active' is the Phase 2 collapsed non-terminal stage. The legacy 9-value
-// stages are still accepted for backwards compatibility until the admin UI
-// stops writing them (Phase 3).
-const VALID_STAGES = ['active','quoted','deposit_taken','parts_pending','parts_in_progress','parts_received','repair_scheduled','done','declined','cancelled'];
+// Phase 3e: only the 4 real stage values are accepted. The legacy 6-value
+// stages were purged once the admin UI (NewRepairButton + detail page) stopped
+// writing them.
+const VALID_STAGES = ['active','done','declined','cancelled'];
 const VALID_PART_STATUSES = ['need_to_order','ordered','following_up','received'];
 const VALID_DELIVERY = ['delivery','pickup'];
 
@@ -6077,25 +6077,32 @@ async function repairsHandler(req, url, env) {
     try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
     const {
       customer_name = '', customer_phone = '', vehicle = '', rego = '',
-      description = '', quote_cents = 0, stage = 'quoted',
-      deposit_cents = 0, deposit_method = '', deposit_at = 0,
-      origin_booking_uid = '', repair_booking_uid = '', notes = '',
-      dropoff_date = '', dropoff_time = '09:00', dropoff_note = '',
-      repair_date = '', repair_start_time = '07:00', repair_end_time = '18:00', repair_note = '',
-      pickup_date = '', pickup_time = '18:00', pickup_note = '',
+      description = '', address = '', quote_cents = 0, stage = 'active',
+      no_parts_needed = 0,
+      origin_booking_uid = '', notes = '',
     } = body;
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
+    // Legacy columns on repair_jobs (deposit_*, final_*, dropoff_*, etc.)
+    // are still in the schema but are never written by this endpoint any
+    // more. Payments and events go through /payments and /events. They'll
+    // be dropped in Phase 3e-ii.
+    const deposit_cents = 0, deposit_method = '', deposit_at = 0;
+    const repair_booking_uid = '';
+    const dropoff_date = '', dropoff_time = '09:00', dropoff_note = '';
+    const repair_date = '', repair_start_time = '07:00', repair_end_time = '18:00', repair_note = '';
+    const pickup_date = '', pickup_time = '18:00', pickup_note = '';
     const now = Date.now();
     const { meta } = await env.DB.prepare(
       `INSERT INTO repair_jobs
-       (customer_name,customer_phone,vehicle,rego,description,quote_cents,stage,
+       (customer_name,customer_phone,vehicle,rego,description,address,quote_cents,stage,no_parts_needed,
         deposit_cents,deposit_method,deposit_at,origin_booking_uid,repair_booking_uid,notes,
         dropoff_date,dropoff_time,dropoff_note,repair_date,repair_start_time,repair_end_time,repair_note,
         pickup_date,pickup_time,pickup_note,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).bind(
-      customer_name, customer_phone, vehicle, rego, description,
-      quote_cents, stage, deposit_cents, deposit_method, deposit_at,
+      customer_name, customer_phone, vehicle, rego, description, address,
+      quote_cents, stage, no_parts_needed ? 1 : 0,
+      deposit_cents, deposit_method, deposit_at,
       origin_booking_uid, repair_booking_uid, notes,
       dropoff_date, dropoff_time, dropoff_note,
       repair_date, repair_start_time, repair_end_time, repair_note,
@@ -6104,13 +6111,7 @@ async function repairsHandler(req, url, env) {
     ).run();
     const id = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    const job = results[0];
-    // Mirror legacy columns into repair_events / repair_payments, then let
-    // syncJobEvent (which operates on repair_events) do all iCloud writes.
-    await mirrorJobToNewTables(env, job).catch(e => console.error('mirror new tables:', e));
-    await syncAllJobEvents(env, id).catch(e => console.error('syncAllJobEvents:', e));
-    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    return jsonResponse({ repair: fresh[0] }, 201);
+    return jsonResponse({ repair: results[0] }, 201);
   }
 
   return jsonResponse({ error: 'method not allowed' }, 405);
@@ -6140,26 +6141,13 @@ async function repairByIdHandler(req, url, env) {
     const cur = existing[0];
     const stage = body.stage ?? cur.stage;
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
-    const newFinalCents = body.final_payment_cents ?? cur.final_payment_cents ?? 0;
-    const isFirstPayment = newFinalCents > 0 && !cur.final_paid_at;
-    const isClearing = newFinalCents === 0 && cur.final_paid_at;
-    const newDepositCents = body.deposit_cents ?? cur.deposit_cents ?? 0;
-    const isFirstDeposit = newDepositCents > 0 && !cur.deposit_at;
-    const { y: fy, m: fm, d: fd } = todayInTz(env.TIMEZONE || 'Australia/Brisbane');
-    const todayStr = fy + '-' + pad(fm) + '-' + pad(fd);
-    const finalPaidAt = isClearing ? null : (isFirstPayment ? Math.floor(Date.now() / 1000) : (cur.final_paid_at ?? null));
-    const finalPaidAtDate = isClearing ? null : (isFirstPayment ? todayStr : (cur.final_paid_at_date ?? null));
-    const depositAt = isFirstDeposit ? Math.floor(Date.now() / 1000) : (body.deposit_at ?? cur.deposit_at ?? null);
-    const depositAtDate = isFirstDeposit ? todayStr : (cur.deposit_at_date ?? null);
+    // Phase 3e: this endpoint only updates job-level basics. Payments and
+    // schedule changes go through /payments and /events respectively.
     await env.DB.prepare(
       `UPDATE repair_jobs SET
-       customer_name=?,customer_phone=?,vehicle=?,rego=?,description=?,quote_cents=?,stage=?,
-       deposit_cents=?,deposit_method=?,deposit_at=?,deposit_at_date=?,origin_booking_uid=?,repair_booking_uid=?,notes=?,
-       dropoff_date=?,dropoff_note=?,dropoff_time=?,
-       pickup_date=?,pickup_note=?,pickup_time=?,
-       repair_date=?,repair_note=?,repair_start_time=?,repair_end_time=?,
-       final_payment_cents=?,final_payment_method=?,final_paid_at=?,final_paid_at_date=?,
-       updated_at=?
+         customer_name=?, customer_phone=?, vehicle=?, rego=?,
+         description=?, address=?, quote_cents=?, stage=?, no_parts_needed=?,
+         origin_booking_uid=?, notes=?, updated_at=?
        WHERE id=?`
     ).bind(
       body.customer_name ?? cur.customer_name,
@@ -6167,40 +6155,17 @@ async function repairByIdHandler(req, url, env) {
       body.vehicle ?? cur.vehicle,
       body.rego ?? cur.rego,
       body.description ?? cur.description,
+      body.address ?? cur.address ?? '',
       body.quote_cents ?? cur.quote_cents,
       stage,
-      newDepositCents,
-      body.deposit_method ?? cur.deposit_method,
-      depositAt,
-      depositAtDate,
+      (body.no_parts_needed ?? cur.no_parts_needed) ? 1 : 0,
       body.origin_booking_uid ?? cur.origin_booking_uid,
-      body.repair_booking_uid ?? cur.repair_booking_uid,
       body.notes ?? cur.notes,
-      body.dropoff_date ?? cur.dropoff_date ?? '',
-      body.dropoff_note ?? cur.dropoff_note ?? '',
-      body.dropoff_time ?? cur.dropoff_time ?? '09:00',
-      body.pickup_date ?? cur.pickup_date ?? '',
-      body.pickup_note ?? cur.pickup_note ?? '',
-      body.pickup_time ?? cur.pickup_time ?? '18:00',
-      body.repair_date ?? cur.repair_date ?? '',
-      body.repair_note ?? cur.repair_note ?? '',
-      body.repair_start_time ?? cur.repair_start_time ?? '07:00',
-      body.repair_end_time ?? cur.repair_end_time ?? '18:00',
-      newFinalCents,
-      body.final_payment_method ?? cur.final_payment_method ?? null,
-      finalPaidAt,
-      finalPaidAtDate,
       Date.now(),
-      id
+      id,
     ).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    const job = results[0];
-    // Mirror legacy columns into repair_events / repair_payments, then let
-    // syncJobEvent (which operates on repair_events) do all iCloud writes.
-    await mirrorJobToNewTables(env, job).catch(e => console.error('mirror new tables:', e));
-    await syncAllJobEvents(env, id).catch(e => console.error('syncAllJobEvents:', e));
-    const { results: fresh } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
-    return jsonResponse({ repair: fresh[0] });
+    return jsonResponse({ repair: results[0] });
   }
 
   if (req.method === 'DELETE') {
@@ -6441,81 +6406,6 @@ async function syncAllJobEvents(env, jobId) {
     try { await syncJobEvent(env, e, job); }
     catch (err) { console.error(`syncJobEvent job=${jobId} event=${e.id}:`, err); }
   }
-}
-
-// ================= Double-write bridge (Phase 2c) =================
-//
-// During the Phase 2 transition, the admin keeps writing the old columns on
-// repair_jobs (deposit_cents, final_payment_cents, dropoff_date, etc.).
-// This helper mirrors those writes into repair_payments / repair_events so
-// both schemas stay in sync until the admin is rewritten to use the new
-// endpoints directly (Phase 3).
-//
-// Assumption during this window: per (job, kind) there is exactly ONE mirror
-// row (because each job has exactly one deposit / final / dropoff / repair /
-// pickup column). That assumption is only valid while admin edits are the
-// only writer to those kinds. Rows created via the new endpoints are
-// out-of-band for this mirror.
-
-async function mirrorPaymentFromJobColumns(env, jobId, kind, cents, method, atDate, atUnix) {
-  if (!cents || cents === 0) {
-    await env.DB.prepare(`DELETE FROM repair_payments WHERE job_id=? AND kind=?`).bind(jobId, kind).run();
-    return;
-  }
-  const effectiveDate = atDate || todayBrisbaneISO(env);
-  const { results } = await env.DB.prepare(
-    `SELECT id FROM repair_payments WHERE job_id=? AND kind=? LIMIT 1`
-  ).bind(jobId, kind).all();
-  if (results.length) {
-    await env.DB.prepare(
-      `UPDATE repair_payments SET cents=?, method=?, received_at_date=? WHERE id=?`
-    ).bind(cents, method || '', effectiveDate, results[0].id).run();
-  } else {
-    const createdAt = atUnix || Math.floor(Date.now() / 1000);
-    await env.DB.prepare(
-      `INSERT INTO repair_payments (job_id,kind,cents,method,received_at_date,note,created_at)
-       VALUES (?,?,?,?,?,?,?)`
-    ).bind(jobId, kind, cents, method || '', effectiveDate, '', createdAt).run();
-  }
-}
-
-async function mirrorEventFromJobColumns(env, jobId, kind, date, startTime, endTime, note, calUid) {
-  if (!date) {
-    await env.DB.prepare(`DELETE FROM repair_events WHERE job_id=? AND kind=?`).bind(jobId, kind).run();
-    return;
-  }
-  const hasDep = await hasDepositForJob(env, jobId);
-  const status = hasDep ? 'confirmed' : 'tentative';
-  const now = Date.now();
-  const { results } = await env.DB.prepare(
-    `SELECT id, location, cal_uid FROM repair_events WHERE job_id=? AND kind=? LIMIT 1`
-  ).bind(jobId, kind).all();
-  if (results.length) {
-    // Preserve existing cal_uid (syncJobEvent may have rotated it). Only fall
-    // back to the legacy *_cal_uid column if the mirror row has none.
-    const effectiveCalUid = results[0].cal_uid || calUid || '';
-    await env.DB.prepare(
-      `UPDATE repair_events SET
-         date=?, start_time=?, end_time=?, status=?, note=?, cal_uid=?, updated_at=?
-       WHERE id=?`
-    ).bind(date, startTime || '', endTime || '', status, note || '', effectiveCalUid, now, results[0].id).run();
-  } else {
-    const location = '';
-    const onCalendar = defaultOnCalendar(kind, location);
-    await env.DB.prepare(
-      `INSERT INTO repair_events
-       (job_id,kind,date,start_time,end_time,location,status,note,on_calendar,cal_uid,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
-    ).bind(jobId, kind, date, startTime || '', endTime || '', location, status, note || '', onCalendar, calUid || '', now, now).run();
-  }
-}
-
-async function mirrorJobToNewTables(env, job) {
-  await mirrorPaymentFromJobColumns(env, job.id, 'deposit', job.deposit_cents, job.deposit_method, job.deposit_at_date, job.deposit_at);
-  await mirrorPaymentFromJobColumns(env, job.id, 'final',   job.final_payment_cents, job.final_payment_method, job.final_paid_at_date, job.final_paid_at);
-  await mirrorEventFromJobColumns(env, job.id, 'dropoff', job.dropoff_date, job.dropoff_time, '', job.dropoff_note, job.dropoff_cal_uid);
-  await mirrorEventFromJobColumns(env, job.id, 'repair',  job.repair_date,  job.repair_start_time, job.repair_end_time, job.repair_note, job.repair_cal_uid);
-  await mirrorEventFromJobColumns(env, job.id, 'pickup',  job.pickup_date,  job.pickup_time, '', job.pickup_note, job.pickup_cal_uid);
 }
 
 // ================= Repair Payments =================
