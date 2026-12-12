@@ -1775,6 +1775,24 @@ async function printPage(env, origin, dateParam = '') {
   const isTomorrow = target.y === tom.getFullYear() && target.m === tom.getMonth() + 1 && target.d === tom.getDate();
   const targetIso = `${target.y}-${pad(target.m)}-${pad(target.d)}`;
 
+  // Build a cal_uid → repair job data map so our repair events (synced
+  // to iCloud by syncJobEvent) render with the right customer / vehicle /
+  // balance info instead of a sparse row.
+  const repairByCalUid = new Map();
+  {
+    const { results } = await env.DB.prepare(`
+      SELECT e.cal_uid, e.kind AS event_kind, e.location AS event_location,
+             e.start_time, e.end_time, e.status AS event_status, e.note AS event_note,
+             j.id AS job_id, j.customer_name, j.customer_phone,
+             j.vehicle, j.rego, j.description, j.quote_cents,
+             COALESCE((SELECT SUM(cents) FROM repair_payments WHERE job_id = j.id), 0) AS paid_cents
+      FROM repair_events e
+      JOIN repair_jobs j ON j.id = e.job_id
+      WHERE e.cal_uid != ''
+    `).all();
+    for (const r of results) repairByCalUid.set(r.cal_uid, r);
+  }
+
   const services = [];
   const priceTotals = [];
   const bookingData = [];  // mirror of row data for JS modal
@@ -1798,16 +1816,40 @@ async function printPage(env, origin, dateParam = '') {
       </tr>`;
     }
 
+    // If this iCloud event is one of our repair_events, override the generic
+    // "SMS/FB booking" rendering with the real job data from D1.
+    const repairMatch = repairByCalUid.get(e.uid || '');
+
     const isSms = !e.psid;
     const summaryParsed = parseSummaryFields(e.summary || '');
     const descService = desc.match(/^Service:\s*(.+)$/im)?.[1]?.trim() || '';
     let service = summaryParsed.service || descService || e.service || '';
     let price = summaryParsed.price || e.price || '';
     let vehicle = desc.match(/^Vehicle:\s*(.+)$/im)?.[1]?.trim() || summaryParsed.vehicle || e.vehicle || '';
+    if (repairMatch) {
+      const kindLabel = {
+        dropoff: '📥 Dropoff', repair: '🔧 Repair', pickup: '🚗 Pickup',
+        part_pickup: '📦 Part pickup', custom: '📌',
+      }[repairMatch.event_kind] || repairMatch.event_kind;
+      const timeStr = repairMatch.end_time ? `${repairMatch.start_time}–${repairMatch.end_time}` : '';
+      const descPart = (repairMatch.description && repairMatch.event_kind === 'repair')
+        ? ` — ${repairMatch.description}` : '';
+      const tentative = repairMatch.event_status === 'tentative' ? ' <span class="who-mobile">(tentative)</span>' : '';
+      service = `${kindLabel}${timeStr ? ` ${timeStr}` : ''}${descPart}${tentative}`;
+      vehicle = [repairMatch.vehicle, repairMatch.rego].filter(Boolean).join(' · ');
+      // Balance for pickup, quote for others.
+      const balance = Math.max(0, (repairMatch.quote_cents || 0) - (repairMatch.paid_cents || 0));
+      if (repairMatch.event_kind === 'pickup' && balance > 0) {
+        price = `$${(balance / 100).toFixed(0)}`;
+      } else if (repairMatch.quote_cents > 0 && repairMatch.event_kind === 'repair') {
+        price = `$${(repairMatch.quote_cents / 100).toFixed(0)}`;
+      }
+    }
     services.push(service);
     const priceNum = parseInt(String(price).replace(/[^\d]/g, ''), 10);
     if (priceNum > 0) priceTotals.push(priceNum);
-    const mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
+    let mobile = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || '';
+    if (repairMatch && !mobile) mobile = repairMatch.customer_phone || '';
     // Two separate notes fields in the Calendar description:
     //   "AI notes: ..." = extracted by AI from the conversation (customer context)
     //   "Notes: ..."    = Andy's own records (quotes, follow-up, reminders)
@@ -1818,13 +1860,14 @@ async function printPage(env, origin, dateParam = '') {
     // the loose "Notes:" regex doesn't accidentally grab the AI line.
     const descNoUniAi = desc.replace(/^AI notes:.*$/gim, '');
     const userNotes = descNoUniAi.match(/^Notes:\s*([\s\S]+)/im)?.[1]?.trim() || '';
-    const srcClass = isSms ? 'badge-sms' : 'badge-fb';
-    const srcLabel = isSms ? 'SMS' : 'FB';
+    const srcClass = repairMatch ? 'badge-repair' : (isSms ? 'badge-sms' : 'badge-fb');
+    const srcLabel = repairMatch ? 'REPAIR' : (isSms ? 'SMS' : 'FB');
     const addr = splitAddress(e.location || '');
     const addrHtml = addr.suburb
       ? `<span class="addr-street">${addr.street}</span><span class="addr-suburb">${addr.suburb}</span>`
       : `<span class="addr-street">${addr.street}</span>`;
     let name = (e.name || '').trim();
+    if (repairMatch && !name) name = (repairMatch.customer_name || '').trim();
     const digits = s => (s || '').replace(/[^\d]/g, '');
     const nameIsPhone = name && digits(name) && digits(name) === digits(mobile);
     const nameIsEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(name);
@@ -1864,7 +1907,8 @@ async function printPage(env, origin, dateParam = '') {
     if (userNotes) notesHtml.push(`<div class="svc-notes user-note">📌 ${userNotes}</div>`);
     if (aiNotes) notesHtml.push(`<div class="svc-notes ai-note">🤖 ${aiNotes}</div>`);
     const serviceCell = `${service}${notesHtml.join('')}`;
-    return `<tr data-idx="${i}" onclick="openBookingModal(${i})">
+    const trClass = repairMatch ? 'repair-row' : '';
+    return `<tr${trClass ? ` class="${trClass}"` : ''} data-idx="${i}" onclick="openBookingModal(${i})">
       <td class="n">${i + 1}</td>
       <td class="src"><span class="${srcClass}">${srcLabel}</span></td>
       <td class="time">${clock}</td>
@@ -1933,10 +1977,12 @@ async function printPage(env, origin, dateParam = '') {
   td.src { padding: 9px 2px; width: 26px; text-align: center; }
   /* Grayscale-friendly: SMS is a filled black pill, FB is an outlined one.
      Distinct on a B&W printer without relying on color. */
-  .badge-fb, .badge-sms, .badge-task { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 0.65em; font-weight: bold; letter-spacing: 0.2px; line-height: 1.3; }
+  .badge-fb, .badge-sms, .badge-task, .badge-repair { display: inline-block; padding: 1px 5px; border-radius: 3px; font-size: 0.65em; font-weight: bold; letter-spacing: 0.2px; line-height: 1.3; }
   .badge-sms { background: #111; color: #fff; }
   .badge-fb { background: #fff; color: #111; border: 1px solid #111; padding: 0 4px; }
   .badge-task { background: #fef3dc; color: #7a4a00; border: 1px solid #e0a040; }
+  .badge-repair { background: #7c3aed; color: #fff; }
+  tr.repair-row td.svc { font-weight: 600; }
   tr.task-row { background: #fffdf5; }
   tr.task-row td.task-name { font-style: italic; color: #555; }
   tr.task-carryover { background: #fff3e0; }
