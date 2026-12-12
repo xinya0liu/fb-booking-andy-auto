@@ -5963,35 +5963,67 @@ async function repairStuckHandler(req, env) {
 async function repairsHandler(req, url, env) {
   if (req.method === 'GET') {
     const date = url.searchParams.get('date') || '';
-    let rows;
     if (date) {
-      // For run page: repairs with part actions today OR dropoff/pickup today.
+      // Run page: repairs with ANY activity on the given date.
+      // Sources of "activity": repair_events on the date, parts with an
+      // action_date here, or payments received on this date.
+      // Also include legacy dropoff/repair/pickup/deposit/final date columns
+      // during the Phase 2 transition.
       const { results: jobs } = await env.DB.prepare(
         `SELECT DISTINCT rj.*
          FROM repair_jobs rj
-         LEFT JOIN repair_parts rp ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
-         WHERE rp.id IS NOT NULL OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ? OR rj.final_paid_at_date = ? OR rj.deposit_at_date = ?
+         LEFT JOIN repair_events re ON re.job_id = rj.id AND re.date = ?
+         LEFT JOIN repair_parts rp  ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
+         LEFT JOIN repair_payments pm ON pm.job_id = rj.id AND pm.received_at_date = ?
+         WHERE re.id IS NOT NULL
+            OR rp.id IS NOT NULL
+            OR pm.id IS NOT NULL
+            OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ?
+            OR rj.final_paid_at_date = ? OR rj.deposit_at_date = ?
          ORDER BY rj.updated_at DESC`
-      ).bind(date, date, date, date, date, date).all();
+      ).bind(date, date, date, date, date, date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
-      const { results: parts } = await env.DB.prepare(
-        `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
-      ).bind(...jobIds, date).all();
+      const [{ results: parts }, { results: events }, { results: payments }] = await Promise.all([
+        env.DB.prepare(
+          `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
+        ).bind(...jobIds, date).all(),
+        env.DB.prepare(
+          `SELECT * FROM repair_events WHERE job_id IN (${placeholders}) AND date = ?`
+        ).bind(...jobIds, date).all(),
+        env.DB.prepare(
+          `SELECT * FROM repair_payments WHERE job_id IN (${placeholders}) AND received_at_date = ?`
+        ).bind(...jobIds, date).all(),
+      ]);
       const partsMap = new Map();
       for (const p of parts) {
         if (!partsMap.has(p.repair_job_id)) partsMap.set(p.repair_job_id, []);
         partsMap.get(p.repair_job_id).push(p);
       }
-      return jsonResponse({ repairs: jobs.map(j => ({ ...j, action_parts: partsMap.get(j.id) || [] })) });
-    } else {
-      const { results } = await env.DB.prepare(
-        'SELECT * FROM repair_jobs ORDER BY updated_at DESC'
-      ).all();
-      rows = results;
+      const eventsMap = new Map();
+      for (const e of events) {
+        if (!eventsMap.has(e.job_id)) eventsMap.set(e.job_id, []);
+        eventsMap.get(e.job_id).push(e);
+      }
+      const paymentsMap = new Map();
+      for (const p of payments) {
+        if (!paymentsMap.has(p.job_id)) paymentsMap.set(p.job_id, []);
+        paymentsMap.get(p.job_id).push(p);
+      }
+      return jsonResponse({
+        repairs: jobs.map(j => ({
+          ...j,
+          action_parts: partsMap.get(j.id) || [],
+          today_events: eventsMap.get(j.id) || [],
+          today_payments: paymentsMap.get(j.id) || [],
+        })),
+      });
     }
-    return jsonResponse({ repairs: rows });
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM repair_jobs ORDER BY updated_at DESC'
+    ).all();
+    return jsonResponse({ repairs: results });
   }
 
   if (req.method === 'POST') {
