@@ -6109,32 +6109,20 @@ async function repairsHandler(req, url, env) {
       origin_booking_uid = '', notes = '',
     } = body;
     if (!VALID_STAGES.includes(stage)) return jsonResponse({ error: 'invalid stage' }, 400);
-    // Legacy columns on repair_jobs (deposit_*, final_*, dropoff_*, etc.)
-    // are still in the schema but are never written by this endpoint any
-    // more. Payments and events go through /payments and /events. They'll
-    // be dropped in Phase 3e-ii.
-    const deposit_cents = 0, deposit_method = '', deposit_at = 0;
-    const repair_booking_uid = '';
-    const dropoff_date = '', dropoff_time = '09:00', dropoff_note = '';
-    const repair_date = '', repair_start_time = '07:00', repair_end_time = '18:00', repair_note = '';
-    const pickup_date = '', pickup_time = '18:00', pickup_note = '';
     const now = Date.now();
+    // Phase 3e-ii: repair_jobs is now 14 columns only. Payments and
+    // events are inserted via /payments and /events after this returns.
     const { meta } = await env.DB.prepare(
       `INSERT INTO repair_jobs
-       (customer_name,customer_phone,vehicle,rego,description,address,quote_cents,stage,no_parts_needed,
-        deposit_cents,deposit_method,deposit_at,origin_booking_uid,repair_booking_uid,notes,
-        dropoff_date,dropoff_time,dropoff_note,repair_date,repair_start_time,repair_end_time,repair_note,
-        pickup_date,pickup_time,pickup_note,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+       (customer_name,customer_phone,vehicle,rego,description,address,
+        quote_cents,stage,no_parts_needed,origin_booking_uid,notes,
+        created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).bind(
       customer_name, customer_phone, vehicle, rego, description, address,
       quote_cents, stage, no_parts_needed ? 1 : 0,
-      deposit_cents, deposit_method, deposit_at,
-      origin_booking_uid, repair_booking_uid, notes,
-      dropoff_date, dropoff_time, dropoff_note,
-      repair_date, repair_start_time, repair_end_time, repair_note,
-      pickup_date, pickup_time, pickup_note,
-      now, now
+      origin_booking_uid, notes,
+      now, now,
     ).run();
     const id = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
