@@ -1936,6 +1936,7 @@ async function printPage(env, origin, dateParam = '') {
   const summaryLine = summaryBits.join(' · ');
 
   const tableHtml = bookings.length === 0 ? '' : `
+  <div class="table-wrap">
   <table>
     <thead><tr>
       <th class="col-n">#</th><th class="col-src">Src</th><th class="col-time">Time</th>
@@ -1944,6 +1945,7 @@ async function printPage(env, origin, dateParam = '') {
     </tr></thead>
     <tbody>${rows}</tbody>
   </table>
+  </div>
   <div class="collected-line" id="collected-line" style="display:none"></div>`;
 
   // Load any daily notes Andy has written for this date (persisted in KV).
@@ -2054,7 +2056,15 @@ async function printPage(env, origin, dateParam = '') {
     .print-btn { padding: 4px 7px; font-size: 0.72em; margin-left: auto; }
   }
   @media (max-width: 600px) {
+    /* Reduce side margins so the zoomed table isn't cropped on the right.
+       Deliberately not restyling the print page itself — this only affects
+       the on-screen preview. Printed output still uses the body margin
+       because print media doesn't match this breakpoint. */
+    body { margin: 12px 8px; }
     h2 { font-size: 3.2vw; white-space: nowrap; }
+    /* Wrap the table in a horizontally-scrollable container so very wide
+       rows can still be checked by swiping instead of being clipped. */
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
     table { zoom: 0.4; }
   }
   #print-modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:999; align-items:center; justify-content:center; }
