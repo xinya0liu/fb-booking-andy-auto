@@ -3511,14 +3511,18 @@ async function revenueHandler(env, url) {
      FROM bookings_meta
      WHERE status != 'cancelled' OR status IS NULL`
   ).bind(startSec, endSec, startSec, endSec).all();
+  // Phase 3e-ii: repair final_payment_* columns are gone. Query
+  // repair_payments instead. 'transfer' is excluded to avoid
+  // double-counting with bookings_meta (same money, two tables).
   const { results: repairResults } = await env.DB.prepare(
-    `SELECT COALESCE(SUM(final_payment_cents), 0) AS final_cents
-     FROM repair_jobs
-     WHERE final_paid_at >= ? AND final_paid_at <= ? AND final_payment_cents > 0`
+    `SELECT COALESCE(SUM(cents), 0) AS repair_cents
+     FROM repair_payments
+     WHERE created_at >= ? AND created_at <= ?
+       AND kind IN ('deposit','final','partial','refund')`
   ).bind(startSec, endSec).all();
   const row = results[0] || {};
-  const finalCents = repairResults[0]?.final_cents || 0;
-  return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) + finalCents });
+  const repairCents = repairResults[0]?.repair_cents || 0;
+  return jsonResponse({ collected_cents: (row.actual_cents || 0) + (row.deposit_cents || 0) + repairCents });
 }
 
 // Pull all VEVENTs in a date window (default ~1 year back, 400d forward), parse
