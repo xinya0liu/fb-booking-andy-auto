@@ -6256,6 +6256,7 @@ async function repairPartsHandler(req, url, env) {
       delivery_method = 'delivery', eta = '', status = 'need_to_order',
       action_type = '', action_date = '', action_note = '',
       ordered_at = 0, received_at = 0, notes = '',
+      quantity = 1, cost_cents = 0, customer_supplied = 0,
     } = body;
     if (!VALID_PART_STATUSES.includes(status)) return jsonResponse({ error: 'invalid status' }, 400);
     if (!VALID_DELIVERY.includes(delivery_method)) return jsonResponse({ error: 'invalid delivery_method' }, 400);
@@ -6263,11 +6264,13 @@ async function repairPartsHandler(req, url, env) {
     const { meta } = await env.DB.prepare(
       `INSERT INTO repair_parts
        (repair_job_id,description,part_number,supplier,delivery_method,eta,status,
-        action_type,action_date,action_note,ordered_at,received_at,notes,created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        action_type,action_date,action_note,ordered_at,received_at,notes,
+        quantity,cost_cents,customer_supplied,created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).bind(
       repairId, description, part_number, supplier, delivery_method, eta, status,
-      action_type, action_date, action_note, ordered_at, received_at, notes, now
+      action_type, action_date, action_note, ordered_at, received_at, notes,
+      quantity, cost_cents, customer_supplied, now
     ).run();
     const partId = meta.last_row_id;
     const { results } = await env.DB.prepare('SELECT * FROM repair_parts WHERE id = ?').bind(partId).all();
@@ -6303,7 +6306,8 @@ async function repairPartByIdHandler(req, url, env) {
     await env.DB.prepare(
       `UPDATE repair_parts SET
        description=?,part_number=?,supplier=?,delivery_method=?,eta=?,status=?,
-       action_type=?,action_date=?,action_note=?,ordered_at=?,received_at=?,notes=?
+       action_type=?,action_date=?,action_note=?,ordered_at=?,received_at=?,notes=?,
+       quantity=?,cost_cents=?,customer_supplied=?
        WHERE id=? AND repair_job_id=?`
     ).bind(
       body.description ?? cur.description,
@@ -6318,6 +6322,9 @@ async function repairPartByIdHandler(req, url, env) {
       body.ordered_at ?? cur.ordered_at,
       body.received_at ?? cur.received_at,
       body.notes ?? cur.notes,
+      body.quantity ?? cur.quantity ?? 1,
+      body.cost_cents ?? cur.cost_cents ?? 0,
+      body.customer_supplied ?? cur.customer_supplied ?? 0,
       partId, repairId
     ).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(now, repairId).run();
