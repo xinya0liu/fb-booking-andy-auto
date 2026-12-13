@@ -6215,6 +6215,12 @@ async function repairByIdHandler(req, url, env) {
       Date.now(),
       id,
     ).run();
+    // When a job is cancelled, remove all its calendar events from iCloud.
+    if (stage === 'cancelled' && cur.stage !== 'cancelled') {
+      await env.DB.prepare('UPDATE repair_events SET on_calendar=0, updated_at=? WHERE job_id=?')
+        .bind(Date.now(), id).run();
+      syncAllJobEvents(env, id).catch(e => console.error('cancel cal-sync:', e));
+    }
     const { results } = await env.DB.prepare('SELECT * FROM repair_jobs WHERE id = ?').bind(id).all();
     return jsonResponse({ repair: results[0] });
   }
@@ -6355,17 +6361,55 @@ async function repairPartByIdHandler(req, url, env) {
 //
 // Summary gets a '?' prefix when status='tentative'.
 
-function buildJobEventSummary(event, job) {
+// Convert AU domestic number to E.164 international (+61…).
+function phoneToIntl(phone) {
+  const digits = String(phone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('61') && digits.length >= 11) return '+' + digits;
+  if (digits.startsWith('0') && digits.length >= 9) return '+61' + digits.slice(1);
+  return '+' + digits;
+}
+
+// Compute balance due given job and its payments.
+// Returns { totalPaidCents, balanceCents } both ≥ 0.
+function jobBalance(job, payments) {
+  const paid = (payments || []).reduce((sum, p) => {
+    return p.kind === 'refund' ? sum - p.cents : sum + p.cents;
+  }, 0);
+  const balance = (job.quote_cents || 0) - Math.max(0, paid);
+  return { totalPaidCents: Math.max(0, paid), balanceCents: Math.max(0, balance) };
+}
+
+// Title format for repair events:
+//   {? prefix} 🔧 {description} ${balance/quote} · {rego} · {vehicle}
+// Drops vehicle if title > 45 chars; never drops description or price.
+function buildJobEventSummary(event, job, payments) {
   const prefix = event.status === 'tentative' ? '? ' : '';
   const rego = job.rego ? ` · ${job.rego}` : '';
   const vehicle = job.vehicle ? ` · ${job.vehicle}` : '';
+  const { totalPaidCents, balanceCents } = jobBalance(job, payments);
+  // Show balance if any unpaid, else quote if no payments, else nothing (paid in full).
+  const moneyStr = balanceCents > 0
+    ? ` $${Math.round(balanceCents / 100)}`
+    : (totalPaidCents === 0 && job.quote_cents > 0)
+      ? ` $${Math.round(job.quote_cents / 100)}`
+      : '';
+
   switch (event.kind) {
-    case 'repair':
-      return `${prefix}🔧${rego}${vehicle}`.trim() || `${prefix}🔧 Repair`;
+    case 'repair': {
+      const desc = (job.description || 'Repair').trim();
+      let title = `${prefix}🔧 ${desc}${moneyStr}${rego}${vehicle}`;
+      // Trim to ~45 chars: drop vehicle first, never drop desc or price.
+      if (title.length > 45) title = `${prefix}🔧 ${desc}${moneyStr}${rego}`;
+      return title.trim();
+    }
     case 'dropoff':
       return `${prefix}📥 Dropoff${rego}${vehicle}`;
-    case 'pickup':
-      return `${prefix}🚗 Pickup${rego}${vehicle}`;
+    case 'pickup': {
+      // Add balance due only if something is still owed at pickup time.
+      const bal = balanceCents > 0 ? ` · bal $${Math.round(balanceCents / 100)}` : '';
+      return `${prefix}🚗 Pickup${bal}${rego}${vehicle}`;
+    }
     case 'part_pickup':
       return `${prefix}📦 Collect${event.note ? ' · ' + event.note : ''}`;
     case 'custom':
@@ -6374,14 +6418,26 @@ function buildJobEventSummary(event, job) {
   return `${prefix}${event.kind}`;
 }
 
-function buildJobEventDescription(event, job) {
+function buildJobEventDescription(event, job, payments) {
   const lines = [];
   if (job.description) lines.push(job.description);
   if (event.note && event.note !== job.description) lines.push(event.note);
-  const who = job.customer_name || job.customer_phone;
-  if (who) lines.push(who);
-  if (job.customer_phone && job.customer_phone !== who) lines.push(`sms:${job.customer_phone}`);
-  if (job.quote_cents) lines.push(`Quote $${(job.quote_cents / 100).toFixed(0)}`);
+  if (job.customer_name) lines.push(job.customer_name);
+  if (job.customer_phone) {
+    const intl = phoneToIntl(job.customer_phone);
+    lines.push(intl ? `sms://${intl}` : `sms://${job.customer_phone}`);
+  }
+  if (job.quote_cents > 0) {
+    const { totalPaidCents, balanceCents } = jobBalance(job, payments);
+    const quoteStr = `Quote $${Math.round(job.quote_cents / 100)}`;
+    if (totalPaidCents > 0) {
+      const paidStr = `Paid $${Math.round(totalPaidCents / 100)}`;
+      const balStr = balanceCents > 0 ? ` · Balance $${Math.round(balanceCents / 100)}` : ' · Paid in full';
+      lines.push(`${quoteStr} · ${paidStr}${balStr}`);
+    } else {
+      lines.push(quoteStr);
+    }
+  }
   return lines.join('\n');
 }
 
@@ -6408,8 +6464,6 @@ async function syncJobEvent(env, event, job) {
   const endMs = event.end_time
     ? zonedToUtc(`${event.date}T${event.end_time}`, cfg.tz)
     : startMs + 60 * 60 * 1000;
-  const summary = buildJobEventSummary(event, job);
-  const description = buildJobEventDescription(event, job);
   const location = event.location || '';
 
   let uid, rawId, putHeaders;
@@ -6435,6 +6489,12 @@ async function syncJobEvent(env, event, job) {
     uid = `${rawId}-job-event@fb-booking`;
     putHeaders = { 'if-none-match': '*' };
   }
+
+  const { results: payments } = await env.DB.prepare(
+    'SELECT kind, cents FROM repair_payments WHERE job_id = ?'
+  ).bind(job.id).all();
+  const summary = buildJobEventSummary(event, job, payments);
+  const description = buildJobEventDescription(event, job, payments);
 
   const ics = buildEvent({ uid, startMs, endMs, summary, description, location, tz: cfg.tz });
   await dav(env, 'PUT', `${cal}${rawId}.ics`, { body: ics, headers: putHeaders });
