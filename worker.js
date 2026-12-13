@@ -1604,6 +1604,42 @@ async function handleScheduled(cron, env) {
     return;
   }
 
+  // 0 22 * * * = 8am Brisbane → repair date approaching, parts not all in
+  if (cron === '0 22 * * *') {
+    const { results: jobs } = await env.DB.prepare(`
+      SELECT j.* FROM repair_jobs j
+      WHERE j.stage NOT IN ('done','declined','cancelled')
+        AND j.no_parts_needed = 0
+        AND EXISTS (SELECT 1 FROM repair_events e2 WHERE e2.job_id = j.id AND e2.kind = 'repair')
+        AND EXISTS (SELECT 1 FROM repair_parts pt WHERE pt.repair_job_id = j.id AND pt.status != 'received')
+        AND (
+          EXISTS (
+            SELECT 1 FROM repair_events e
+            WHERE e.job_id = j.id AND e.kind = 'repair'
+              AND e.date >= date('now', '+10 hours')
+              AND e.date <= date('now', '+10 hours', '+2 days')
+          )
+          OR EXISTS (
+            SELECT 1 FROM repair_parts pt
+            JOIN repair_events e ON e.job_id = pt.repair_job_id
+            WHERE pt.repair_job_id = j.id AND e.kind = 'repair'
+              AND pt.eta != '' AND pt.eta > e.date
+          )
+        )
+    `).all();
+    if (!jobs.length) return;
+    const lines = jobs.map(j => {
+      const id = [j.rego, j.vehicle].filter(Boolean).join(' · ') || `Job #${j.id}`;
+      return `🔧 ${id}${j.description ? ' — ' + j.description : ''}`;
+    });
+    await barkBooking(env,
+      `⚠️ ${jobs.length} repair${jobs.length > 1 ? 's' : ''} — parts not all in`,
+      lines.join('\n'),
+      '',
+    );
+    return;
+  }
+
   const bookings = await findTomorrowBookings(env, cfg);
   console.log('[scheduled] bookings found:', bookings.length);
   if (!bookings.length) {
