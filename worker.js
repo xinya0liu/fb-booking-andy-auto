@@ -4690,6 +4690,42 @@ async function vehiclesApi(req, env) {
   if (!env.DB) return jsonResponse({ error: 'D1 binding missing' }, 500);
   const url = new URL(req.url);
   const id = url.searchParams.get('id');
+  const action = url.searchParams.get('action');
+
+  // Report-only duplicate scan: groups rows by (make,model,year_start,year_end,
+  // refrigerant,charge_g,variant). Groups with count>1 are true duplicates; the
+  // caller can then decide which to keep (Cooldrive wins per Step b).
+  if (req.method === 'GET' && action === 'duplicates') {
+    const { results: groups } = await env.DB.prepare(`
+      SELECT
+        make, model, year_start, year_end, refrigerant, charge_g, variant,
+        COUNT(*) AS cnt,
+        GROUP_CONCAT(id,         '|') AS ids,
+        GROUP_CONCAT(source,     '|') AS sources,
+        GROUP_CONCAT(updated_at, '|') AS updated_ats
+      FROM vehicles
+      GROUP BY
+        make      COLLATE NOCASE,
+        model     COLLATE NOCASE,
+        year_start, year_end,
+        refrigerant COLLATE NOCASE,
+        charge_g,
+        variant   COLLATE NOCASE
+      HAVING cnt > 1
+      ORDER BY make COLLATE NOCASE, model COLLATE NOCASE, year_start
+    `).all();
+    // Split the pipe-joined strings into arrays so the client can iterate.
+    const dupes = groups.map(g => ({
+      make: g.make, model: g.model,
+      year_start: g.year_start, year_end: g.year_end,
+      refrigerant: g.refrigerant, charge_g: g.charge_g, variant: g.variant,
+      count: g.cnt,
+      ids: String(g.ids).split('|').map(Number),
+      sources: String(g.sources).split('|'),
+      updated_ats: String(g.updated_ats).split('|').map(Number),
+    }));
+    return jsonResponse({ dupes, total: dupes.length });
+  }
 
   if (req.method === 'GET' && id) {
     const numId = Number(id);
