@@ -1005,6 +1005,18 @@ ${conversationText}`;
   res.date = dm ? { y: +dm[1], m: +dm[2], d: +dm[3] } : null;
   res.start = sm ? { h: +sm[1], min: +sm[2] } : null;
   res.end = em ? { h: +em[1], min: +em[2] } : null;
+  // Guard: if AI returned a past year for a d/m that is upcoming, promote
+  // to current or next year. Mirrors parseDate's year-inference logic.
+  // Prevents "24/12 Tuesday" being resolved to 2024 when today is 2026.
+  if (res.date) {
+    const tod = todayInTz(cfg.tz);
+    const todayMs = Date.UTC(tod.y, tod.m - 1, tod.d);
+    if (res.date.y < tod.y) {
+      let ny = tod.y;
+      if (Date.UTC(ny, res.date.m - 1, res.date.d) < todayMs - 7 * 864e5) ny++;
+      res.date = { y: ny, m: res.date.m, d: res.date.d };
+    }
+  }
   return res;
 }
 
