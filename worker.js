@@ -6106,8 +6106,6 @@ async function repairsHandler(req, url, env) {
       // Run page: repairs with ANY activity on the given date.
       // Sources of "activity": repair_events on the date, parts with an
       // action_date here, or payments received on this date.
-      // Also include legacy dropoff/repair/pickup/deposit/final date columns
-      // during the Phase 2 transition.
       const { results: jobs } = await env.DB.prepare(
         `SELECT DISTINCT rj.*
          FROM repair_jobs rj
@@ -6117,10 +6115,8 @@ async function repairsHandler(req, url, env) {
          WHERE re.id IS NOT NULL
             OR rp.id IS NOT NULL
             OR pm.id IS NOT NULL
-            OR rj.dropoff_date = ? OR rj.pickup_date = ? OR rj.repair_date = ?
-            OR rj.final_paid_at_date = ? OR rj.deposit_at_date = ?
          ORDER BY rj.updated_at DESC`
-      ).bind(date, date, date, date, date, date, date, date).all();
+      ).bind(date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
