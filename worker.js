@@ -6152,7 +6152,7 @@ async function repairsHandler(req, url, env) {
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
-      const [{ results: parts }, { results: events }, { results: payments }, { results: totals }] = await Promise.all([
+      const [{ results: parts }, { results: events }, { results: payments }, { results: totals }, { results: adjTotals }] = await Promise.all([
         env.DB.prepare(
           `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
         ).bind(...jobIds, date).all(),
@@ -6163,11 +6163,16 @@ async function repairsHandler(req, url, env) {
           `SELECT * FROM repair_payments WHERE job_id IN (${placeholders}) AND received_at_date = ?`
         ).bind(...jobIds, date).all(),
         env.DB.prepare(
-          `SELECT job_id, SUM(cents) AS total FROM repair_payments WHERE job_id IN (${placeholders}) GROUP BY job_id`
+          `SELECT job_id, SUM(CASE WHEN kind='refund' THEN -cents ELSE cents END) AS total FROM repair_payments WHERE job_id IN (${placeholders}) GROUP BY job_id`
+        ).bind(...jobIds).all(),
+        env.DB.prepare(
+          `SELECT job_id, SUM(cents) AS total FROM repair_quote_adjustments WHERE job_id IN (${placeholders}) GROUP BY job_id`
         ).bind(...jobIds).all(),
       ]);
       const totalsMap = new Map();
       for (const t of totals) totalsMap.set(t.job_id, t.total);
+      const adjMap = new Map();
+      for (const a of adjTotals) adjMap.set(a.job_id, a.total);
       const partsMap = new Map();
       for (const p of parts) {
         if (!partsMap.has(p.repair_job_id)) partsMap.set(p.repair_job_id, []);
@@ -6190,11 +6195,15 @@ async function repairsHandler(req, url, env) {
           today_events: eventsMap.get(j.id) || [],
           today_payments: paymentsMap.get(j.id) || [],
           paid_total_cents: totalsMap.get(j.id) || 0,
+          effective_quote_cents: j.quote_cents + (adjMap.get(j.id) || 0),
         })),
       });
     }
     const { results } = await env.DB.prepare(
-      'SELECT * FROM repair_jobs ORDER BY updated_at DESC'
+      `SELECT rj.*, COALESCE(rj.quote_cents + adj.total, rj.quote_cents) AS effective_quote_cents
+       FROM repair_jobs rj
+       LEFT JOIN (SELECT job_id, SUM(cents) AS total FROM repair_quote_adjustments GROUP BY job_id) adj ON adj.job_id = rj.id
+       ORDER BY rj.updated_at DESC`
     ).all();
     return jsonResponse({ repairs: results });
   }
