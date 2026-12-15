@@ -6145,9 +6145,8 @@ async function repairsHandler(req, url, env) {
          LEFT JOIN repair_events re ON re.job_id = rj.id AND re.date = ?
          LEFT JOIN repair_parts rp  ON rp.repair_job_id = rj.id AND rp.action_date = ? AND rp.status != 'received'
          LEFT JOIN repair_payments pm ON pm.job_id = rj.id AND pm.received_at_date = ?
-         WHERE re.id IS NOT NULL
-            OR rp.id IS NOT NULL
-            OR pm.id IS NOT NULL
+         WHERE rj.stage NOT IN ('cancelled','declined')
+           AND (re.id IS NOT NULL OR rp.id IS NOT NULL OR pm.id IS NOT NULL)
          ORDER BY rj.updated_at DESC`
       ).bind(date, date, date).all();
       if (!jobs.length) return jsonResponse({ repairs: [] });
