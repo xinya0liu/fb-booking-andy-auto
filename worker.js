@@ -729,7 +729,15 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
       throw e;
     }
     await barkBooking(env, `🔄 Booking updated: ${target.name || 'SMS Customer'}`, replyLines.join('\n'), '', '');
-    return { reply: `🔄 Andy Auto AC Regas\n${replyLines.join('\n')}\nSee you then!`, time_label: null };
+    // Return the effective time label so server.py can update the Contact card.
+    // Use the new time if rescheduled; fall back to the existing booking time.
+    const updatedTimeLabel = changes.DTSTART
+      ? (() => { const { y, m, d } = ai.date; const { h, min } = ai.start;
+          const c = `${h % 12 || 12}${min ? ':' + pad(min) : ''}${h < 12 ? 'am' : 'pm'}`;
+          return `${d}/${m} ${WD_LONG[dowOf({ y, m, d })]} ${c}`; })()
+      : (() => { const c = `${old.h % 12 || 12}${old.min ? ':' + pad(old.min) : ''}${old.h < 12 ? 'am' : 'pm'}`;
+          return `${old.d}/${old.m} ${WD_LONG[dowOf(old)]} ${c}`; })();
+    return { reply: `🔄 Andy Auto AC Regas\n${replyLines.join('\n')}\nSee you then!`, time_label: updatedTimeLabel, ai_name: ai.name || '' };
   }
 
   if (action === 'cancelled' || action === 'cancel') {
