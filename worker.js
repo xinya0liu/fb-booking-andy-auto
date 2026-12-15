@@ -6163,7 +6163,7 @@ async function repairsHandler(req, url, env) {
           `SELECT * FROM repair_payments WHERE job_id IN (${placeholders}) AND received_at_date = ?`
         ).bind(...jobIds, date).all(),
         env.DB.prepare(
-          `SELECT job_id, SUM(CASE WHEN kind='refund' THEN -cents ELSE cents END) AS total FROM repair_payments WHERE job_id IN (${placeholders}) GROUP BY job_id`
+          `SELECT job_id, SUM(cents) AS total FROM repair_payments WHERE job_id IN (${placeholders}) GROUP BY job_id`
         ).bind(...jobIds).all(),
         env.DB.prepare(
           `SELECT job_id, SUM(cents) AS total FROM repair_quote_adjustments WHERE job_id IN (${placeholders}) GROUP BY job_id`
