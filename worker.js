@@ -3001,7 +3001,7 @@ async function reportPage(req, url, env) {
     // repair — that money is already counted via bookings_meta on the
     // regas side, so we exclude it here to avoid double-counting.
     env.DB.prepare(
-      `SELECT cents, method, received_at_date
+      `SELECT cents, method, received_at_date, card_time
          FROM repair_payments
          WHERE kind IN ('deposit','final','partial','refund')
            AND created_at >= ? AND created_at < ?`
@@ -3009,9 +3009,9 @@ async function reportPage(req, url, env) {
   ]);
 
   // Aggregations
-  let collected = 0, quoted = 0, cash = 0, payid = 0, mixed = 0, unpaidAmt = 0;
+  let collected = 0, quoted = 0, cash = 0, payid = 0, card = 0, mixed = 0, unpaidAmt = 0;
   let countDone = 0, countPartial = 0, countNoShow = 0, countCancel = 0, countUnpaid = 0;
-  let repairCollected = 0, repairCash = 0, repairPayid = 0, repairCount = 0;
+  let repairCollected = 0, repairCash = 0, repairPayid = 0, repairCard = 0, repairCount = 0;
   const byDay = new Map();    // 'YYYY-MM-DD' → {count, collected}
   const byMethod = { cash: 0, payid: 0, mixed: 0, unpaid: 0 };
 
@@ -3023,6 +3023,7 @@ async function reportPage(req, url, env) {
     repairCount++;
     if (rp.method === 'cash') { cash += amt; byMethod.cash++; repairCash += amt; }
     else if (rp.method === 'payid') { payid += amt; byMethod.payid++; repairPayid += amt; }
+    else if (rp.method === 'card') { card += amt; repairCard += amt; }
     const dayKey = rp.received_at_date || '';
     if (dayKey) {
       const bucket = byDay.get(dayKey) || { count: 0, collected: 0, cash: 0, payid: 0, unpaid: 0 };
@@ -3073,12 +3074,12 @@ async function reportPage(req, url, env) {
       label,
       period: startParam ? 'custom' : period,
       week_monday: weekMonday,
-      collected, cash, payid, mixed, unpaid_amount: unpaidAmt,
+      collected, cash, payid, card, mixed, unpaid_amount: unpaidAmt,
       count_done: countDone, count_partial: countPartial,
       count_no_show: countNoShow, count_cancel: countCancel, count_unpaid: countUnpaid,
       booking_count: metas.length,
       repair_collected: repairCollected, repair_cash: repairCash,
-      repair_payid: repairPayid, repair_count: repairCount,
+      repair_payid: repairPayid, repair_card: repairCard, repair_count: repairCount,
       by_day: Array.from(byDay.entries())
         .filter(([date]) => (!minDateStr || date >= minDateStr) && (!maxDateStr || date <= maxDateStr))
         .sort().reverse()
@@ -6453,9 +6454,8 @@ function phoneToIntl(phone) {
 // Compute balance due given job and its payments.
 // Returns { totalPaidCents, balanceCents } both ≥ 0.
 function jobBalance(job, payments) {
-  const paid = (payments || []).reduce((sum, p) => {
-    return p.kind === 'refund' ? sum - p.cents : sum + p.cents;
-  }, 0);
+  // cents is already signed: positives = money in, negatives = refunds/reversals.
+  const paid = (payments || []).reduce((sum, p) => sum + p.cents, 0);
   const balance = (job.quote_cents || 0) - Math.max(0, paid);
   return { totalPaidCents: Math.max(0, paid), balanceCents: Math.max(0, balance) };
 }
@@ -6624,14 +6624,14 @@ async function repairPaymentsHandler(req, url, env) {
     if (!job.length) return jsonResponse({ error: 'repair job not found' }, 404);
     let body;
     try { body = await req.json(); } catch { return jsonResponse({ error: 'invalid json' }, 400); }
-    const { kind, cents, method = '', received_at_date = todayBrisbaneISO(env), note = '' } = body;
+    const { kind, cents, method = '', received_at_date = todayBrisbaneISO(env), note = '', card_time = '' } = body;
     if (!VALID_PAYMENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
     if (typeof cents !== 'number' || !Number.isFinite(cents)) return jsonResponse({ error: 'invalid cents' }, 400);
     const now = Math.floor(Date.now() / 1000);
     const { meta } = await env.DB.prepare(
-      `INSERT INTO repair_payments (job_id,kind,cents,method,received_at_date,note,created_at)
-       VALUES (?,?,?,?,?,?,?)`
-    ).bind(jobId, kind, cents, method, received_at_date, note, now).run();
+      `INSERT INTO repair_payments (job_id,kind,cents,method,received_at_date,note,card_time,created_at)
+       VALUES (?,?,?,?,?,?,?,?)`
+    ).bind(jobId, kind, cents, method, received_at_date, note, card_time, now).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
     const { results } = await env.DB.prepare('SELECT * FROM repair_payments WHERE id=?').bind(meta.last_row_id).all();
 
@@ -6662,13 +6662,14 @@ async function repairPaymentByIdHandler(req, url, env) {
     const kind = body.kind ?? cur.kind;
     if (!VALID_PAYMENT_KINDS.includes(kind)) return jsonResponse({ error: 'invalid kind' }, 400);
     await env.DB.prepare(
-      `UPDATE repair_payments SET kind=?,cents=?,method=?,received_at_date=?,note=? WHERE id=?`
+      `UPDATE repair_payments SET kind=?,cents=?,method=?,received_at_date=?,note=?,card_time=? WHERE id=?`
     ).bind(
       kind,
       body.cents ?? cur.cents,
       body.method ?? cur.method,
       body.received_at_date ?? cur.received_at_date,
       body.note ?? cur.note,
+      body.card_time ?? cur.card_time ?? '',
       paymentId,
     ).run();
     await env.DB.prepare('UPDATE repair_jobs SET updated_at=? WHERE id=?').bind(Date.now(), jobId).run();
