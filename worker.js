@@ -728,16 +728,22 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
       if (e.status === 412) throw new Error('The event was changed on another device. Please send the update again.');
       throw e;
     }
-    await barkBooking(env, `🔄 Booking updated: ${target.name || 'SMS Customer'}`, replyLines.join('\n'), '', '');
-    // Return the effective time label so server.py can update the Contact card.
-    // Use the new time if rescheduled; fall back to the existing booking time.
+    // Don't fire Bark here — return bark_title/bark_body so server.py can
+    // send it after appending the contact-update result (mirrors confirmed flow).
     const updatedTimeLabel = changes.DTSTART
       ? (() => { const { y, m, d } = ai.date; const { h, min } = ai.start;
           const c = `${h % 12 || 12}${min ? ':' + pad(min) : ''}${h < 12 ? 'am' : 'pm'}`;
           return `${d}/${m} ${WD_LONG[dowOf({ y, m, d })]} ${c}`; })()
       : (() => { const c = `${old.h % 12 || 12}${old.min ? ':' + pad(old.min) : ''}${old.h < 12 ? 'am' : 'pm'}`;
           return `${old.d}/${old.m} ${WD_LONG[dowOf(old)]} ${c}`; })();
-    return { reply: `🔄 Andy Auto AC Regas\n${replyLines.join('\n')}\nSee you then!`, time_label: updatedTimeLabel, ai_name: ai.name || '' };
+    return {
+      reply: `🔄 Andy Auto AC Regas\n${replyLines.join('\n')}\nSee you then!`,
+      time_label: updatedTimeLabel,
+      ai_name: ai.name || '',
+      bark_title: `🔄 Booking updated: ${target.name || 'SMS Customer'}`,
+      bark_body: replyLines.join('\n'),
+      bark_copy: '',
+    };
   }
 
   if (action === 'cancelled' || action === 'cancel') {
@@ -755,8 +761,14 @@ async function doKeywordBooking(conversationText, phone, action, env, cfg, conta
     }
     const p = localParts(target.startMs, cfg.tz);
     const more = list.length > 1 ? '\nℹ️ This customer has other upcoming bookings.' : '';
-    await barkBooking(env, `❌ Booking cancelled: ${target.name || 'SMS Customer'}`, [p.label, target.service].filter(Boolean).join(' · ') + more, '', '');
-    return { reply: `Feel free to rebook anytime!`, time_label: null };
+    return {
+      reply: `Feel free to rebook anytime!`,
+      time_label: null,
+      clear_contact: true,
+      bark_title: `❌ Booking cancelled: ${target.name || 'SMS Customer'}`,
+      bark_body: [p.label, target.service].filter(Boolean).join(' · ') + more,
+      bark_copy: '',
+    };
   }
 
   throw new Error(`Action "${action}" not yet supported via iMessage keyword`);
