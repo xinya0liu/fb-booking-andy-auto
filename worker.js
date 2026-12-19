@@ -1802,7 +1802,7 @@ function isReminderEligible(e, cfg) {
   const createdDay = new Date(created.y, created.m - 1, created.d);
   const apptDay = new Date(appt.y, appt.m - 1, appt.d);
   const diffDays = Math.round((apptDay - createdDay) / 86400000);
-  if (diffDays <= 2) return { eligible: false, reason: null, unknown: false };
+  if (diffDays <= 1) return { eligible: false, reason: null, unknown: false };
   return { eligible: true, reason: `booked ${diffDays} day${diffDays !== 1 ? 's' : ''} ago`, unknown: false };
 }
 
