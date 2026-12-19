@@ -1658,7 +1658,13 @@ async function handleScheduled(cron, env) {
 
     // SMS reminders via server.py — schedule eligible bookings in D1
     if (env.DB) {
-      const smsEvents = toRemind.filter(e => !e.psid && e.uid && !/^Task:\s*yes/im.test(e.description || ''));
+      const REPAIR_PFXS = ['Arriving:', 'To order:', 'Follow up:', 'Dropoff:', 'Repair:', 'Pickup:', '🔧', '? 🔧'];
+      const smsEvents = toRemind.filter(e =>
+        !e.psid && e.uid &&
+        !/^Task:\s*yes/im.test(e.description || '') &&
+        !REPAIR_PFXS.some(p => (e.summary || '').startsWith(p)) &&
+        !/-job-event@|-part@|-repair-/.test(e.uid)
+      );
       if (smsEvents.length) {
         const ph = smsEvents.map(() => '?').join(',');
         const { results: metaRows } = await env.DB.prepare(
@@ -1815,7 +1821,13 @@ async function remindersListHandler(env, url) {
     target = { y: tom.getFullYear(), m: tom.getMonth() + 1, d: tom.getDate() };
   }
   const events = await findTomorrowBookings(env, cfg, { target });
-  const smsEvents = events.filter(e => !e.psid && !/^Task:\s*yes/im.test(e.description || ''));
+  const REPAIR_PREFIXES = ['Arriving:', 'To order:', 'Follow up:', 'Dropoff:', 'Repair:', 'Pickup:', '🔧', '? 🔧'];
+  const smsEvents = events.filter(e =>
+    !e.psid &&
+    !/^Task:\s*yes/im.test(e.description || '') &&
+    !REPAIR_PREFIXES.some(p => (e.summary || '').startsWith(p)) &&
+    !/-job-event@|-part@|-repair-/.test(e.uid || '')
+  );
   const uids = smsEvents.map(e => e.uid).filter(Boolean);
   let metaMap = {};
   if (uids.length && env.DB) {
