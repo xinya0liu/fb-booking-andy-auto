@@ -241,6 +241,37 @@ curl "https://fb-booking-andy-auto.susanna0liu.workers.dev/refrigerant-prices?se
 
 ## iMessage 服务维护（Andy Mac）
 
+### server.py 更新流程（三个文件要分清）
+
+Andy Mac 上运行的 server.py 有**三个拷贝**，升级要按顺序来：
+
+```
+① 项目仓库（Claude 编辑的地方）
+   /Users/liuxinya/Projects/fb-booking-andy-auto/server.py
+
+② 暂存区（upgrade.sh 读的地方）
+   /Users/Shared/server.py
+
+③ 实际运行（launchd 跑的地方）
+   /Users/andy/imessage-service/server.py
+```
+
+**每次 Claude 改了 server.py，都必须走完这两步才生效：**
+
+**第一步（Claude 做）：** 把项目仓库的文件复制到暂存区
+```bash
+cp /Users/liuxinya/Projects/fb-booking-andy-auto/server.py /Users/Shared/server.py
+```
+
+**第二步（Andy 做）：** 在 Terminal 运行 upgrade.sh，把暂存区部署到运行目录并重启服务
+```bash
+bash /Users/shared/upgrade.sh
+```
+
+> ⚠️ 常见误区：用 launchctl unload/load 重启服务，只是重跑已有的 `/Users/andy/imessage-service/server.py`，**不会拉取新代码**。如果第一步没做，重启也没用。
+
+---
+
 升级 server.py（在 Andy 账号 Terminal 运行）：
 ```bash
 bash /Users/shared/upgrade.sh

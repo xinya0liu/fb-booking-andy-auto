@@ -366,7 +366,8 @@ def scan_keywords():
                         bark_title = result.get("bark_title", "")
                         bark_body = result.get("bark_body", "")
                         bark_copy = result.get("bark_copy", "")
-                        if time_label and action == 'confirmed':
+                        clear_contact = result.get("clear_contact", False)
+                        if time_label and action in ('confirmed', 'updated'):
                             contact_ok = False
                             try:
                                 name_suffix = ai_name or contact_name
@@ -377,10 +378,13 @@ def scan_keywords():
                             except Exception as ce:
                                 print(f"Save contact failed for {phone}: {ce}", flush=True)
                             if bark_title:
-                                # bark_title is like "📅 SMS Booking added: John"
-                                # → "Booking added: John saved to contact" or "Booking added: John ❌"
-                                base = bark_title.replace("📅 SMS ", "")
-                                final_title = ("✅ " + base + " saved to contact") if contact_ok else ("❌ " + base + " failed to save contact")
+                                if action == 'confirmed':
+                                    # "📅 SMS Booking added: John" → "✅ Booking added: John saved to contact"
+                                    base = bark_title.replace("📅 SMS ", "")
+                                    final_title = ("✅ " + base + " saved to contact") if contact_ok else ("❌ " + base + " failed to save contact")
+                                else:
+                                    # "🔄 Booking updated: John" → "🔄 Booking updated: John → updated to contact"
+                                    final_title = (bark_title + " → updated to contact") if contact_ok else (bark_title + " ❌ contact not updated")
                                 try:
                                     bark_req = urllib.request.Request(
                                         f"{WORKER}/send-bark?secret={s}",
@@ -391,6 +395,40 @@ def scan_keywords():
                                     urllib.request.urlopen(bark_req, timeout=10)
                                 except Exception as be:
                                     print(f"Bark send failed: {be}", flush=True)
+                        elif clear_contact:
+                            # Booking cancelled — try to strip the time prefix from the contact
+                            contact_suffix = ""
+                            if contact_name:
+                                try:
+                                    save_contact(phone, contact_name)
+                                    print(f"Contact cleared: {phone} → '{contact_name}'", flush=True)
+                                    contact_suffix = " → contact cleared"
+                                except Exception as ce:
+                                    print(f"Clear contact failed for {phone}: {ce}", flush=True)
+                                    contact_suffix = " ❌ contact not cleared"
+                            if bark_title:
+                                try:
+                                    bark_req = urllib.request.Request(
+                                        f"{WORKER}/send-bark?secret={s}",
+                                        data=json.dumps({"title": bark_title + contact_suffix, "body": bark_body, "copy": bark_copy}).encode(),
+                                        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                                        method="POST"
+                                    )
+                                    urllib.request.urlopen(bark_req, timeout=10)
+                                except Exception as be:
+                                    print(f"Bark send failed: {be}", flush=True)
+                        elif bark_title:
+                            # No contact action — just forward the Bark
+                            try:
+                                bark_req = urllib.request.Request(
+                                    f"{WORKER}/send-bark?secret={s}",
+                                    data=json.dumps({"title": bark_title, "body": bark_body, "copy": bark_copy}).encode(),
+                                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                                    method="POST"
+                                )
+                                urllib.request.urlopen(bark_req, timeout=10)
+                            except Exception as be:
+                                print(f"Bark send failed: {be}", flush=True)
                 except urllib.error.HTTPError as e:
                     # Worker returned 4xx/5xx — permanent failure, skip this message
                     print(f"Worker error {e.code} for {phone}: {e.read().decode('utf-8', errors='replace')[:200]}", flush=True)
@@ -448,7 +486,7 @@ def poll_reminders():
                     ok = True
                     error = None
                     try:
-                        send_imessage(phone, text)
+                        send_imessage(phone, text, service='SMS')
                     except Exception as e:
                         ok = False
                         error = str(e)
@@ -461,7 +499,7 @@ def poll_reminders():
                         method="POST"
                     )
                     urllib.request.urlopen(result_req, timeout=15)
-                    print(f"Reminder {'sent' if ok else 'failed'} for {phone}", flush=True)
+                    print(f"Reminder {{'sent' if ok else 'failed'}} for {phone}", flush=True)
         except Exception as e:
             print(f"poll_reminders error: {e}", flush=True)
         time.sleep(5)
