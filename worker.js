@@ -381,6 +381,26 @@ export default {
     }
     // ---------------------------------------------------------------
 
+    // Reminders — admin list + action + server.py send/receive
+    if (url.pathname === '/api/reminders' && req.method === 'GET' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return remindersListHandler(env, url);
+    }
+    if (url.pathname === '/api/reminders/action' && req.method === 'POST' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      return remindersActionHandler(req, env);
+    }
+    if (url.pathname === '/reminder-poll' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      if (req.method !== 'GET') return new Response('method', { status: 405 });
+      return reminderPollHandler(env);
+    }
+    if (url.pathname === '/reminder-result' &&
+        url.searchParams.get('secret') === (env.VERIFY_TOKEN || '')) {
+      if (req.method !== 'POST') return new Response('method', { status: 405 });
+      return reminderResultHandler(req, env);
+    }
+
     // Meta webhook 验证
     if (req.method === 'GET') {
       if (url.searchParams.get('hub.mode') === 'subscribe' &&
@@ -1625,13 +1645,47 @@ async function notFound(env, name, link, hint) {
 async function handleScheduled(cron, env) {
   console.log('[scheduled] fired, cron=', cron);
   const cfg = config(env);
-  // 0 0 * * * = 10am Brisbane → Messenger reminder to customers (skip same-day bookings)
+  // 0 0 * * * = 10am Brisbane → day-before reminders (FB Messenger + SMS)
   if (cron === '0 0 * * *') {
     const toRemind = await findTomorrowBookings(env, cfg, { skipToday: true });
     console.log('[scheduled] customer reminders:', toRemind.length);
+
+    // FB Messenger reminders (existing channel)
     for (const e of toRemind) {
       if (!e.psid) continue;
       await sendToCustomer(e.psid, buildReminderMessage(e, cfg, env), env);
+    }
+
+    // SMS reminders via server.py — schedule eligible bookings in D1
+    if (env.DB) {
+      const smsEvents = toRemind.filter(e => !e.psid && e.uid && !/^Task:\s*yes/im.test(e.description || ''));
+      if (smsEvents.length) {
+        const ph = smsEvents.map(() => '?').join(',');
+        const { results: metaRows } = await env.DB.prepare(
+          `SELECT calendar_uid, status, reminder_status FROM bookings_meta WHERE calendar_uid IN (${ph})`
+        ).bind(...smsEvents.map(e => e.uid)).all();
+        const metaMap = Object.fromEntries(metaRows.map(r => [r.calendar_uid, r]));
+        const now = Math.floor(Date.now() / 1000);
+        for (const e of smsEvents) {
+          const meta = metaMap[e.uid];
+          if (meta?.status && ['cancelled', 'no_show'].includes(meta.status)) continue;
+          if (meta?.reminder_status === 'sent' || meta?.reminder_status === 'skipped') continue;
+          const { eligible } = isReminderEligible(e, cfg);
+          if (!eligible) continue;
+          const phone = (e.description || '').match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || null;
+          const text = buildSmsReminderMessage(e, cfg);
+          await env.DB.prepare(
+            `INSERT INTO bookings_meta (calendar_uid, phone, reminder_status, reminder_message, service_date_ms, updated_at)
+             VALUES (?, ?, 'scheduled', ?, ?, ?)
+             ON CONFLICT(calendar_uid) DO UPDATE SET
+               phone = COALESCE(excluded.phone, bookings_meta.phone),
+               reminder_status = 'scheduled',
+               reminder_message = excluded.reminder_message,
+               service_date_ms = COALESCE(excluded.service_date_ms, bookings_meta.service_date_ms),
+               updated_at = excluded.updated_at`
+          ).bind(e.uid, phone, text, e.startMs, now).run();
+        }
+      }
     }
     return;
   }
@@ -1715,6 +1769,175 @@ function buildReminderMessage(e, cfg, env) {
   lines.push(`Time: ${when}`);
   lines.push('See you then!');
   return lines.join('\n');
+}
+
+function buildSmsReminderMessage(e, cfg) {
+  const p = localParts(e.startMs, cfg.tz);
+  const h12 = p.h % 12 || 12;
+  const ampm = p.h < 12 ? 'am' : 'pm';
+  const timeStr = p.min === 0 ? `${h12}${ampm}` : `${h12}:${pad(p.min)}${ampm}`;
+  const dateStr = `${p.d}/${p.m} ${WD_LONG[dowOf(p)]}`;
+  return [
+    'Hi, this is a friendly reminder of your appointment tomorrow with Andy Auto AC Regas,',
+    `${dateStr} at ${timeStr}.`,
+    "Please let me know if you can't make it.",
+    'Thank you,',
+    'Andy',
+  ].join('\n');
+}
+
+// Returns { eligible, reason, unknown } for a CalDAV event.
+// "Old booking" = appointment is more than 2 calendar days after it was booked.
+// If createdMs is unknown, treat as old (eligible).
+function isReminderEligible(e, cfg) {
+  if (!e.createdMs) return { eligible: true, reason: 'booked-in unknown', unknown: true };
+  const created = localParts(e.createdMs, cfg.tz);
+  const appt = localParts(e.startMs, cfg.tz);
+  const createdDay = new Date(created.y, created.m - 1, created.d);
+  const apptDay = new Date(appt.y, appt.m - 1, appt.d);
+  const diffDays = Math.round((apptDay - createdDay) / 86400000);
+  if (diffDays <= 2) return { eligible: false, reason: null, unknown: false };
+  return { eligible: true, reason: `booked ${diffDays} day${diffDays !== 1 ? 's' : ''} ago`, unknown: false };
+}
+
+// ================= Reminders — admin list =================
+
+async function remindersListHandler(env, url) {
+  const cfg = config(env);
+  const today = todayInTz(cfg.tz);
+  const dateParam = url.searchParams.get('date');
+  let target;
+  if (dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+    const [y, m, d] = dateParam.split('-').map(Number);
+    target = { y, m, d };
+  } else {
+    const tom = new Date(today.y, today.m - 1, today.d + 1);
+    target = { y: tom.getFullYear(), m: tom.getMonth() + 1, d: tom.getDate() };
+  }
+  const events = await findTomorrowBookings(env, cfg, { target });
+  const smsEvents = events.filter(e => !e.psid && !/^Task:\s*yes/im.test(e.description || ''));
+  const uids = smsEvents.map(e => e.uid).filter(Boolean);
+  let metaMap = {};
+  if (uids.length && env.DB) {
+    const ph = uids.map(() => '?').join(',');
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM bookings_meta WHERE calendar_uid IN (${ph})`
+    ).bind(...uids).all();
+    for (const r of results) metaMap[r.calendar_uid] = r;
+  }
+  const reminders = smsEvents.map(e => {
+    const desc = e.description || '';
+    const phone = desc.match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || null;
+    const vehicle = desc.match(/^Vehicle:\s*(.+)$/im)?.[1]?.trim() || '';
+    const service = e.service || desc.match(/^Service:\s*(.+)$/im)?.[1]?.trim() || '';
+    const p = localParts(e.startMs, cfg.tz);
+    const h12 = p.h % 12 || 12;
+    const ampm = p.h < 12 ? 'am' : 'pm';
+    const timeStr = p.min === 0 ? `${h12}${ampm}` : `${h12}:${pad(p.min)}${ampm}`;
+    const meta = metaMap[e.uid] || null;
+    const { eligible, reason, unknown } = isReminderEligible(e, cfg);
+    return {
+      uid: e.uid,
+      time: timeStr,
+      start_ms: e.startMs,
+      name: e.name || '',
+      phone,
+      vehicle,
+      service,
+      created_ms: e.createdMs || null,
+      reason: eligible ? reason : null,
+      eligible,
+      unknown_created: unknown || false,
+      no_phone: !phone,
+      status: meta?.reminder_status || null,
+      reminder_sent_at: meta?.reminder_sent_at || null,
+      reminder_error: meta?.reminder_error || null,
+      booking_status: meta?.status || null,
+    };
+  }).sort((a, b) => a.start_ms - b.start_ms);
+  const dateStr = `${target.y}-${pad(target.m)}-${pad(target.d)}`;
+  return jsonResponse({ date: dateStr, reminders });
+}
+
+// ================= Reminders — action (skip / send / retry) =================
+
+async function remindersActionHandler(req, env) {
+  const j = await req.json().catch(() => ({}));
+  const uid = (j.uid || '').trim();
+  const action = (j.action || '').trim();
+  const date = (j.date || '').trim(); // YYYY-MM-DD of the appointment day
+  if (!uid || !['skip', 'send', 'retry'].includes(action)) {
+    return jsonResponse({ error: 'uid and action (skip|send|retry) required' }, 400);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const cfg = config(env);
+  if (action === 'skip') {
+    await env.DB.prepare(
+      `INSERT INTO bookings_meta (calendar_uid, reminder_status, updated_at)
+       VALUES (?, 'skipped', ?)
+       ON CONFLICT(calendar_uid) DO UPDATE SET
+         reminder_status = 'skipped', updated_at = excluded.updated_at`
+    ).bind(uid, now).run();
+    return jsonResponse({ ok: true });
+  }
+  // send / retry: look up the booking to build the message
+  let target = null;
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const [y, m, d] = date.split('-').map(Number);
+    target = { y, m, d };
+  } else {
+    const today = todayInTz(cfg.tz);
+    const tom = new Date(today.y, today.m - 1, today.d + 1);
+    target = { y: tom.getFullYear(), m: tom.getMonth() + 1, d: tom.getDate() };
+  }
+  const events = await findTomorrowBookings(env, cfg, { target });
+  const e = events.find(ev => ev.uid === uid);
+  if (!e) return jsonResponse({ error: 'booking not found for that date' }, 404);
+  const phone = (e.description || '').match(/^Mobile:\s*(.+)$/im)?.[1]?.trim() || null;
+  if (!phone) return jsonResponse({ error: 'booking has no phone number' }, 400);
+  const text = buildSmsReminderMessage(e, cfg);
+  await env.DB.prepare(
+    `INSERT INTO bookings_meta (calendar_uid, phone, reminder_status, reminder_message, service_date_ms, updated_at)
+     VALUES (?, ?, 'scheduled', ?, ?, ?)
+     ON CONFLICT(calendar_uid) DO UPDATE SET
+       phone = COALESCE(excluded.phone, bookings_meta.phone),
+       reminder_status = 'scheduled',
+       reminder_message = excluded.reminder_message,
+       reminder_error = NULL,
+       service_date_ms = COALESCE(excluded.service_date_ms, bookings_meta.service_date_ms),
+       updated_at = excluded.updated_at`
+  ).bind(uid, phone, text, e.startMs, now).run();
+  return jsonResponse({ ok: true });
+}
+
+// ================= Reminders — server.py polling endpoints =================
+
+async function reminderPollHandler(env) {
+  if (!env.DB) return jsonResponse({ uid: null, phone: null, text: null });
+  const row = await env.DB.prepare(
+    `SELECT calendar_uid, phone, reminder_message FROM bookings_meta
+     WHERE reminder_status = 'scheduled' LIMIT 1`
+  ).first();
+  if (!row || !row.phone) return jsonResponse({ uid: null, phone: null, text: null });
+  return jsonResponse({ uid: row.calendar_uid, phone: row.phone, text: row.reminder_message });
+}
+
+async function reminderResultHandler(req, env) {
+  const j = await req.json().catch(() => ({}));
+  const uid = (j.uid || '').trim();
+  const ok = !!j.ok;
+  const error = ok ? null : (String(j.error || 'unknown error').slice(0, 500));
+  if (!uid) return jsonResponse({ error: 'uid required' }, 400);
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    `UPDATE bookings_meta SET
+       reminder_status = ?,
+       reminder_sent_at = ?,
+       reminder_error = ?,
+       updated_at = ?
+     WHERE calendar_uid = ?`
+  ).bind(ok ? 'sent' : 'failed', ok ? now : null, error, now, uid).run();
+  return jsonResponse({ ok: true });
 }
 
 // Normalize a free-form address: strip state/country/postcode suffixes and
@@ -3265,6 +3488,7 @@ async function bookingsJsonHandler(env, url) {
       start_ms: e.startMs,
       end_ms: e.endMs,
       duration_min: durationMin,
+      created_at: e.createdMs || null,
       name: isTask ? (e.summary || '').trim() : (e.name || '').trim(),
       phone: mobile,
       service,
@@ -4383,6 +4607,18 @@ async function bookingEditHandlerInner(req, url, env) {
   } catch (e) {
     if (e.status === 412) return jsonResponse({ error: 'event changed elsewhere, reload and try again' }, 409);
     return jsonResponse({ error: e.message || 'update failed' }, 500);
+  }
+
+  // If the appointment date was rescheduled and a reminder was already sent,
+  // clear it so the booking gets reminded again before the new date.
+  if (changes.DTSTART && env.DB) {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `UPDATE bookings_meta SET
+         reminder_status = NULL, reminder_sent_at = NULL,
+         reminder_message = NULL, reminder_error = NULL, updated_at = ?
+       WHERE calendar_uid = ? AND reminder_status = 'sent'`
+    ).bind(now, uid).run();
   }
 
   return jsonResponse({ ok: true });
@@ -6152,7 +6388,7 @@ async function repairsHandler(req, url, env) {
       if (!jobs.length) return jsonResponse({ repairs: [] });
       const jobIds = jobs.map(j => j.id);
       const placeholders = jobIds.map(() => '?').join(',');
-      const [{ results: parts }, { results: events }, { results: payments }, { results: totals }, { results: adjTotals }] = await Promise.all([
+      const [{ results: parts }, { results: events }, { results: payments }, { results: totals }, { results: adjTotals }, { results: nextEvents }] = await Promise.all([
         env.DB.prepare(
           `SELECT * FROM repair_parts WHERE repair_job_id IN (${placeholders}) AND action_date = ? AND status != 'received'`
         ).bind(...jobIds, date).all(),
@@ -6168,11 +6404,16 @@ async function repairsHandler(req, url, env) {
         env.DB.prepare(
           `SELECT job_id, SUM(cents) AS total FROM repair_quote_adjustments WHERE job_id IN (${placeholders}) GROUP BY job_id`
         ).bind(...jobIds).all(),
+        env.DB.prepare(
+          `SELECT job_id, MIN(date) AS next_event_date FROM repair_events WHERE job_id IN (${placeholders}) AND kind IN ('repair','pickup') AND date >= ? GROUP BY job_id`
+        ).bind(...jobIds, date).all(),
       ]);
       const totalsMap = new Map();
       for (const t of totals) totalsMap.set(t.job_id, t.total);
       const adjMap = new Map();
       for (const a of adjTotals) adjMap.set(a.job_id, a.total);
+      const nextEventMap = new Map();
+      for (const n of nextEvents) nextEventMap.set(n.job_id, n.next_event_date);
       const partsMap = new Map();
       for (const p of parts) {
         if (!partsMap.has(p.repair_job_id)) partsMap.set(p.repair_job_id, []);
@@ -6196,6 +6437,7 @@ async function repairsHandler(req, url, env) {
           today_payments: paymentsMap.get(j.id) || [],
           paid_total_cents: totalsMap.get(j.id) || 0,
           effective_quote_cents: j.quote_cents + (adjMap.get(j.id) || 0),
+          next_event_date: nextEventMap.get(j.id) || null,
         })),
       });
     }

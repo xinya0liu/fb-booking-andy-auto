@@ -432,6 +432,41 @@ def poll():
             print(f"poll error: {e}", flush=True)
         time.sleep(5)
 
+def poll_reminders():
+    s = urllib.parse.quote(SECRET)
+    while True:
+        try:
+            url = f"{WORKER}/reminder-poll?secret={s}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read())
+                uid = data.get("uid")
+                phone = data.get("phone")
+                text = data.get("text")
+                if uid and phone and text:
+                    print(f"Sending reminder to {phone}", flush=True)
+                    ok = True
+                    error = None
+                    try:
+                        send_imessage(phone, text)
+                    except Exception as e:
+                        ok = False
+                        error = str(e)
+                        print(f"Reminder send failed for {phone}: {e}", flush=True)
+                    result_body = json.dumps({"uid": uid, "ok": ok, "error": error}).encode()
+                    result_req = urllib.request.Request(
+                        f"{WORKER}/reminder-result?secret={s}",
+                        data=result_body,
+                        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                        method="POST"
+                    )
+                    urllib.request.urlopen(result_req, timeout=15)
+                    print(f"Reminder {'sent' if ok else 'failed'} for {phone}", flush=True)
+        except Exception as e:
+            print(f"poll_reminders error: {e}", flush=True)
+        time.sleep(5)
+
 print("iMessage polling service started", flush=True)
 threading.Thread(target=scan_keywords, daemon=True).start()
+threading.Thread(target=poll_reminders, daemon=True).start()
 poll()
