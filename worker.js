@@ -2983,7 +2983,7 @@ async function refrigerantPricesHandler(req, env) {
 // =========================================================================
 
 const BOOKING_STATUSES = new Set(['done', 'partial', 'no_show', 'cancelled']);
-const PAYMENT_METHODS = new Set(['cash', 'payid', 'mixed', 'unpaid']);
+const PAYMENT_METHODS = new Set(['cash', 'payid', 'card', 'mixed', 'unpaid']);
 
 function parsePriceCents(priceStr) {
   if (!priceStr) return null;
@@ -3677,7 +3677,7 @@ async function bookingsDepositHandler(req, url, env) {
     return Number.isFinite(n) && Math.abs(n) < 1e8 ? Math.round(n * 100) : null;
   };
   const depositAmount = dollarsToCents(body.deposit_amount);
-  const depositMethod = body.deposit_method && ['cash', 'payid'].includes(body.deposit_method)
+  const depositMethod = body.deposit_method && ['cash', 'payid', 'card'].includes(body.deposit_method)
     ? body.deposit_method : null;
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare(
