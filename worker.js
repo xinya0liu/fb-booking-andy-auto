@@ -1926,11 +1926,17 @@ async function remindersActionHandler(req, env) {
 
 async function reminderPollHandler(env) {
   if (!env.DB) return jsonResponse({ uid: null, phone: null, text: null });
+  const now = Math.floor(Date.now() / 1000);
+  // Auto-fail any scheduled rows missing phone or message so they don't block the queue.
+  await env.DB.prepare(
+    `UPDATE bookings_meta SET reminder_status = 'failed', reminder_error = 'no phone or message',
+     updated_at = ? WHERE reminder_status = 'scheduled' AND (phone IS NULL OR reminder_message IS NULL)`
+  ).bind(now).run();
   const row = await env.DB.prepare(
     `SELECT calendar_uid, phone, reminder_message FROM bookings_meta
-     WHERE reminder_status = 'scheduled' LIMIT 1`
+     WHERE reminder_status = 'scheduled' AND phone IS NOT NULL AND reminder_message IS NOT NULL LIMIT 1`
   ).first();
-  if (!row || !row.phone) return jsonResponse({ uid: null, phone: null, text: null });
+  if (!row) return jsonResponse({ uid: null, phone: null, text: null });
   return jsonResponse({ uid: row.calendar_uid, phone: row.phone, text: row.reminder_message });
 }
 
