@@ -499,7 +499,7 @@ def poll_reminders():
                         method="POST"
                     )
                     urllib.request.urlopen(result_req, timeout=15)
-                    print(f"Reminder {{'sent' if ok else 'failed'}} for {phone}", flush=True)
+                    print(f"Reminder {'sent' if ok else 'failed'} for {phone}", flush=True)
         except Exception as e:
             print(f"poll_reminders error: {e}", flush=True)
         time.sleep(5)
